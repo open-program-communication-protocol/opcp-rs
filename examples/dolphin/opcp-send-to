@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Sends the files and folders given as arguments to a program chosen from
+# those that accept all of them, with `opcp programs` and `opcp send`.
+# Needs `opcp` (see find_opcp) and `kdialog`.
+set -u
+
+title="Send to"
+notify() { kdialog --title "$title" --passivepopup "$1" 5; }
+
+# `opcp`: $OPCP, then PATH, then ~/.cargo/bin and ~/.local/bin, which the
+# session of the desktop may not have in its PATH.
+find_opcp() {
+    if [[ -n ${OPCP:-} ]]; then
+        printf '%s\n' "$OPCP"
+        return
+    fi
+    command -v opcp && return
+    local p
+    for p in "$HOME/.cargo/bin/opcp" "$HOME/.local/bin/opcp"; do
+        [[ -x $p ]] && { printf '%s\n' "$p"; return; }
+    done
+    return 1
+}
+if ! opcp=$(find_opcp); then
+    notify "opcp not found: set OPCP, or install it in ~/.cargo/bin or ~/.local/bin."
+    exit 1
+fi
+
+(( $# )) || exit 0
+items=()
+for f in "$@"; do items+=("file:$f"); done
+
+if ! list=$("$opcp" programs --targets "${items[@]}" 2>&1); then
+    notify "$list"
+    exit 1
+fi
+if [[ -z $list ]]; then
+    notify "No program accepts this."
+    exit 0
+fi
+
+# One menu entry per receiver: destination, name, kind, how, target.
+menu=() dests=() names=() targets=()
+i=0
+while IFS=$'\t' read -r dest name kind how target; do
+    label=$name
+    [[ $kind == target ]] && label="$name — ${dest%%/*}"
+    [[ $how == save ]] && label+=" (saves a copy in Downloads)"
+    menu+=("$i" "$label")
+    dests+=("$dest") names+=("$name") targets+=("${target:-}")
+    i=$((i + 1))
+done <<< "$list"
+
+choice=$(kdialog --title "$title" --menu "Send $# item(s) to:" "${menu[@]}") || exit 0
+
+args=()
+[[ -n ${targets[$choice]} ]] && args+=(--target "${targets[$choice]}")
+out=$("$opcp" send "${args[@]}" "${dests[$choice]}" "${items[@]}" 2>&1)
+case $? in
+    # Delivered, or launched with the content: nothing to tell.
+    0 | 4) ;;
+    1) notify "${names[$choice]} did not take it: ${out#opcp: }" ;;
+    2) notify "${names[$choice]} could not be reached." ;;
+    *) notify "Not sent: ${out#opcp: }" ;;
+esac

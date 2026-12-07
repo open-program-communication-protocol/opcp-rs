@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.85"
+repository = "https://github.com/open-program-communication-protocol/opcp-rs"
+
+[workspace.dependencies]
+opcp-core = { path = "crates/opcp-core" }
+opcp-http-unix = { path = "crates/opcp-http-unix" }
+opcp-desktop = { path = "crates/opcp-desktop" }
+bytes = "1.12"
+clap = { version = "4.6", features = ["derive"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+http-body-util = "0.1.5"
+hyper = { version = "1.12", features = ["http1", "client", "server"] }
+libc = "0.2.191"
+multer = "3.1"
+rustix = { version = "1.1.6", features = ["net", "fs", "process", "pipe", "rand"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+zbus = { version = "5.13", default-features = false, features = ["tokio"] }
+tokio = { version = "1.54", features = ["net", "rt", "rt-multi-thread", "macros", "io-util", "sync", "time", "fs", "signal"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

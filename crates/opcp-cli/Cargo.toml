@@ -1,0 +1,22 @@
+[package]
+name = "opcp-cli"
+description = "OPCP command line: listen and send."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "opcp"
+path = "src/main.rs"
+
+[dependencies]
+opcp-desktop.workspace = true
+bytes.workspace = true
+clap.workspace = true
+rustix.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,320 @@
+//! The sending side: one connection per request, and one request per
+//! connection.
+
+use std::future::Future;
+use std::io;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::Mutex;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use bytes::Bytes;
+use http_body_util::BodyExt;
+use hyper::body::{Body, Frame, SizeHint};
+use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE, EXPECT, HOST};
+use hyper::{Method, Request, StatusCode};
+use opcp_core::{DELIVER, Deliver, Error, SendError, TARGETS, Target, VERSION};
+use tokio::net::UnixStream;
+use tokio::sync::oneshot;
+
+use crate::fd::{FdStream, MAX_HANDLES};
+use crate::syntax::VERSION_HEADER;
+use crate::wire::{WireContent, WireDeliver, WireError, WireTargets, ijson_object};
+use crate::{multipart, status};
+
+/// Content as the sender passes it: `data` in memory, `handle` as an open file.
+pub type OutgoingDeliver = Deliver<Bytes, OwnedFd>;
+
+/// Most bytes read from an error or result body.
+const MAX_RESPONSE: usize = 64 * 1024;
+
+/// How long the sender waits for `100 Continue` before sending the body.
+const CONTINUE_WAIT: Duration = Duration::from_secs(1);
+
+/// How the transport failed, or why the request cannot be carried.
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    #[error("{0} handles in one request; this binding carries at most {MAX_HANDLES}")]
+    TooManyHandles(usize),
+    #[error("i/o: {0}")]
+    Io(#[from] io::Error),
+    #[error("http: {0}")]
+    Http(#[from] hyper::Error),
+    #[error("the receiver closed the connection before answering")]
+    NoResponse,
+    #[error("the result is larger than this sender reads")]
+    ResultTooLarge,
+}
+
+/// How long a sender retries `connect()` while the listen queue of the
+/// receiver is full.
+const QUEUE_FULL_WAIT: Duration = Duration::from_secs(1);
+
+/// A connection to a receiver, on which one request is made.
+#[derive(Debug)]
+pub struct Channel {
+    stream: UnixStream,
+}
+
+impl Channel {
+    /// Opens a connection to the socket at `path`. See [`is_absent`] for the
+    /// failures that mean that nobody accepts channels there.
+    pub async fn connect(path: &Path) -> io::Result<Self> {
+        let deadline = tokio::time::Instant::now() + QUEUE_FULL_WAIT;
+        loop {
+            match UnixStream::connect(path).await {
+                Ok(stream) => return Ok(Self { stream }),
+                // Linux answers a non-blocking `connect()` with `EAGAIN` while
+                // the queue of pending connections is full.
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// The socket, to obtain the identity of the receiver from it.
+    pub fn as_fd(&self) -> BorrowedFd<'_> {
+        self.stream.as_fd()
+    }
+
+    /// Makes `deliver` on this connection.
+    pub async fn deliver(self, request: OutgoingDeliver) -> Result<(), SendError<ClientError>> {
+        let (args, data, fds) = split(request);
+        if fds.len() > MAX_HANDLES {
+            return Err(SendError::Unsendable(ClientError::TooManyHandles(
+                fds.len(),
+            )));
+        }
+        let json = serde_json::to_vec(&args).expect("arguments serialize");
+        let body = call(self.stream, fds, DELIVER, json, data).await?;
+        // The result is empty: a JSON object, whose fields are ignored.
+        ijson_object::<serde_json::Map<String, serde_json::Value>>(&body)
+            .map(drop)
+            .map_err(|e| SendError::Rejected(Error::failed(format!("malformed result: {e}"))))
+    }
+
+    /// Makes `targets` on this connection. A result that does not meet the
+    /// specification, such as one with repeated identifiers, is `failed`.
+    pub async fn targets(self) -> Result<Vec<Target>, SendError<ClientError>> {
+        let body = call(self.stream, Vec::new(), TARGETS, b"{}".to_vec(), Vec::new()).await?;
+        ijson_object::<WireTargets>(&body)
+            .and_then(WireTargets::into_core)
+            .map_err(|e| SendError::Rejected(Error::failed(format!("malformed result: {e}"))))
+    }
+}
+
+/// `connect()` failed because the socket does not exist, nobody listens on
+/// it, or the sender is not permitted to connect to it.
+pub fn is_absent(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::PermissionDenied
+    )
+}
+
+/// Sends `deliver` to whoever listens on `socket`, without resolution and
+/// without checking the identity of the receiver.
+pub async fn deliver(
+    socket: &Path,
+    request: OutgoingDeliver,
+) -> Result<(), SendError<ClientError>> {
+    match Channel::connect(socket).await {
+        Ok(c) => c.deliver(request).await,
+        Err(e) if is_absent(&e) => Err(SendError::Unreachable),
+        Err(e) => Err(SendError::Unsendable(e.into())),
+    }
+}
+
+/// Replaces `data` and `handle` by their indices and takes them out.
+fn split(request: OutgoingDeliver) -> (WireDeliver, Vec<Bytes>, Vec<OwnedFd>) {
+    let (mut data, mut fds) = (Vec::new(), Vec::new());
+    let target = request.target().map(|t| t.as_str().to_owned());
+    let content = request
+        .into_content()
+        .into_iter()
+        .map(|c| {
+            let indexed = c
+                .try_map::<_, _, std::convert::Infallible>(
+                    |d| {
+                        data.push(d);
+                        Ok(data.len() as u64 - 1)
+                    },
+                    |h| {
+                        fds.push(h);
+                        Ok(fds.len() as u64 - 1)
+                    },
+                )
+                .unwrap_or_else(|e| match e {});
+            WireContent::from_core(&indexed)
+        })
+        .collect();
+    (WireDeliver { content, target }, data, fds)
+}
+
+/// Sends one operation over a connected stream and reads its outcome: the
+/// body of the result on success. Once connected, any failure leaves the
+/// outcome unknown.
+async fn call(
+    stream: UnixStream,
+    fds: Vec<OwnedFd>,
+    operation: &str,
+    arguments: Vec<u8>,
+    data: Vec<Bytes>,
+) -> Result<Bytes, SendError<ClientError>> {
+    let io = FdStream::sender(stream, fds);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake::<_, GatedBody>(io)
+        .await
+        .map_err(|e| SendError::Interrupted(e.into()))?;
+    let conn = tokio::spawn(conn);
+
+    let builder = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/{operation}"))
+        .header(HOST, "localhost")
+        .header(VERSION_HEADER, VERSION.to_string());
+    let request = if data.is_empty() {
+        builder
+            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_LENGTH, arguments.len())
+            .body(GatedBody::open(arguments.into()))
+    } else {
+        let mp = multipart::encode(&arguments, &data);
+        let (body, gate) = GatedBody::gated(mp.body.clone());
+        let mut req = builder
+            .header(CONTENT_TYPE, mp.content_type())
+            .header(CONTENT_LENGTH, mp.body.len())
+            .header(EXPECT, "100-continue")
+            .body(body)
+            .expect("valid request");
+        // The body is released when `100 Continue` arrives or after
+        // `CONTINUE_WAIT` without an answer, and never if a final response
+        // comes first (hyper's client does not wait, #3833).
+        let gate = Mutex::new(Some(gate));
+        hyper::ext::on_informational(&mut req, move |res| {
+            if res.status() == StatusCode::CONTINUE {
+                if let Some(g) = gate.lock().expect("gate poisoned").take() {
+                    let _ = g.send(());
+                }
+            }
+        });
+        Ok(req)
+    }
+    .expect("valid request");
+
+    let outcome = async {
+        let response = sender.send_request(request).await?;
+        let status = response.status();
+        let body = http_body_util::Limited::new(response.into_body(), MAX_RESPONSE)
+            .collect()
+            .await;
+        Ok::<_, ClientError>((status, body.ok().map(|b| b.to_bytes())))
+    }
+    .await;
+    conn.abort();
+    // A panic in the connection task is a bug; do not hide it.
+    if let Err(e) = conn.await {
+        if e.is_panic() {
+            std::panic::resume_unwind(e.into_panic());
+        }
+    }
+
+    let (status, body) = match outcome {
+        Ok(v) => v,
+        Err(ClientError::Http(e)) if e.is_incomplete_message() => {
+            return Err(SendError::Interrupted(ClientError::NoResponse));
+        }
+        Err(e) => return Err(SendError::Interrupted(e)),
+    };
+    if status == StatusCode::OK {
+        return body.ok_or(SendError::Interrupted(ClientError::ResultTooLarge));
+    }
+    let error = body
+        .and_then(|b| WireError::parse(&b))
+        .map(Error::from)
+        .unwrap_or_else(|| Error::new(status::code_of(status)));
+    Err(SendError::Rejected(error))
+}
+
+/// A request body that can hold its bytes until `100 Continue`, for at most
+/// `CONTINUE_WAIT`.
+#[derive(Debug)]
+pub(crate) struct GatedBody {
+    gate: Gate,
+    data: Option<Bytes>,
+    len: u64,
+}
+
+#[derive(Debug)]
+enum Gate {
+    Open,
+    Waiting(oneshot::Receiver<()>, Pin<Box<tokio::time::Sleep>>),
+    /// A final response came first: the body is never sent. The connection
+    /// is dropped once the response is read.
+    Shut,
+}
+
+impl GatedBody {
+    fn open(data: Bytes) -> Self {
+        Self {
+            gate: Gate::Open,
+            len: data.len() as u64,
+            data: Some(data),
+        }
+    }
+    fn gated(data: Bytes) -> (Self, oneshot::Sender<()>) {
+        let (tx, rx) = oneshot::channel();
+        (
+            Self {
+                gate: Gate::Waiting(rx, Box::pin(tokio::time::sleep(CONTINUE_WAIT))),
+                len: data.len() as u64,
+                data: Some(data),
+            },
+            tx,
+        )
+    }
+}
+
+impl Body for GatedBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let this = self.get_mut();
+        match &mut this.gate {
+            Gate::Open => {}
+            Gate::Shut => return Poll::Pending,
+            Gate::Waiting(rx, wait) => match Pin::new(rx).poll(cx) {
+                Poll::Ready(Ok(())) => this.gate = Gate::Open,
+                Poll::Ready(Err(_)) => {
+                    this.gate = Gate::Shut;
+                    return Poll::Pending;
+                }
+                Poll::Pending => match wait.as_mut().poll(cx) {
+                    Poll::Ready(()) => this.gate = Gate::Open,
+                    Poll::Pending => return Poll::Pending,
+                },
+            },
+        }
+        Poll::Ready(this.data.take().map(|d| Ok(Frame::data(d))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.data.is_none()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.len)
+    }
+}

@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=Notes (OPCP example)
+NoDisplay=true
+Exec=konsole --hold -e opcp listen org.example.Notes --accept "image/*" --accept "text/*"

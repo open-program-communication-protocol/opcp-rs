@@ -1,0 +1,5 @@
+{
+  "id": "org.example.Notes",
+  "name": "Notes (OPCP example)",
+  "accepts": ["image/*", "text/*"]
+}

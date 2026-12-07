@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# Sends what is in the clipboard to a program chosen from those that accept
+# it. Copied files go as files; links as a list of links; an image or text
+# that is only in memory is saved to a file in Downloads when the program
+# chosen has not adopted OPCP. Needs `opcp` (see find_opcp), `wl-paste`
+# (wl-clipboard) and `kdialog`.
+set -u
+
+title="Send clipboard to"
+notify() { kdialog --title "$title" --passivepopup "$1" 5; }
+
+# `opcp`: $OPCP, then PATH, then ~/.cargo/bin and ~/.local/bin, which the
+# session of the desktop may not have in its PATH.
+find_opcp() {
+    if [[ -n ${OPCP:-} ]]; then
+        printf '%s\n' "$OPCP"
+        return
+    fi
+    command -v opcp && return
+    local p
+    for p in "$HOME/.cargo/bin/opcp" "$HOME/.local/bin/opcp"; do
+        [[ -x $p ]] && { printf '%s\n' "$p"; return; }
+    done
+    return 1
+}
+if ! opcp=$(find_opcp); then
+    notify "opcp not found: set OPCP, or install it in ~/.cargo/bin or ~/.local/bin."
+    exit 1
+fi
+
+if ! types=$(wl-paste --list-types 2>/dev/null) || [[ -z $types ]]; then
+    notify "The clipboard is empty."
+    exit 0
+fi
+pick() { grep -m1 -x -E "$1" <<< "$types"; }
+
+# What to send: `items`, and `type` when the bytes are piped from wl-paste.
+items=() type=""
+if pick 'text/uri-list' > /dev/null; then
+    uris=$(wl-paste --no-newline --type text/uri-list)
+    files=() all_files=1
+    while IFS= read -r u; do
+        u=${u%$'\r'}
+        [[ -z $u || $u == \#* ]] && continue
+        if [[ $u == file://* ]]; then
+            p=${u#file://}
+            p=${p#localhost}
+            files+=("file:$(printf '%b' "${p//%/\\x}")")
+        else
+            all_files=0
+        fi
+    done <<< "$uris"
+    if (( all_files && ${#files[@]} )); then
+        items=("${files[@]}")
+    else
+        items=("text;text/uri-list:$uris")
+    fi
+elif t=$(pick 'image/png') || t=$(pick 'image/[^ ;]+'); then
+    type=$t
+    media=$t
+elif t=$(pick 'text/plain;charset=utf-8') || t=$(pick 'UTF8_STRING') || t=$(pick 'text/plain'); then
+    type=$t
+    media=text/plain
+elif t=$(pick '[a-z]+/[^ ]+'); then
+    type=$t
+    media=$t
+else
+    notify "Nothing in the clipboard can be sent."
+    exit 0
+fi
+[[ -n $type ]] && items=("handle;$media:-")
+
+if ! list=$("$opcp" programs --targets --save "${items[@]}" < /dev/null 2>&1); then
+    notify "$list"
+    exit 1
+fi
+if [[ -z $list ]]; then
+    notify "No program accepts this."
+    exit 0
+fi
+
+menu=() dests=() names=() targets=()
+i=0
+while IFS=$'\t' read -r dest name kind how target; do
+    label=$name
+    [[ $kind == target ]] && label="$name — ${dest%%/*}"
+    [[ $how == save ]] && label+=" (saves a copy in Downloads)"
+    menu+=("$i" "$label")
+    dests+=("$dest") names+=("$name") targets+=("${target:-}")
+    i=$((i + 1))
+done <<< "$list"
+
+choice=$(kdialog --title "$title" --menu "Send the clipboard to:" "${menu[@]}") || exit 0
+
+args=(--save)
+[[ -n ${targets[$choice]} ]] && args+=(--target "${targets[$choice]}")
+if [[ -n $type ]]; then
+    out=$(set -o pipefail; wl-paste --type "$type" | "$opcp" send "${args[@]}" "${dests[$choice]}" "${items[@]}" 2>&1)
+    status=$?
+else
+    out=$("$opcp" send "${args[@]}" "${dests[$choice]}" "${items[@]}" 2>&1)
+    status=$?
+fi
+case $status in
+    # Delivered, or launched with the content: nothing to tell.
+    0 | 4) ;;
+    1) notify "${names[$choice]} did not take it: ${out#opcp: }" ;;
+    2) notify "${names[$choice]} could not be reached." ;;
+    *) notify "Not sent: ${out#opcp: }" ;;
+esac
