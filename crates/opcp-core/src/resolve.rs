@@ -7,11 +7,12 @@
 
 use std::future::Future;
 
+use crate::call::{Call, Object};
 use crate::content::Content;
 use crate::deliver::{Deliver, Outcome, SendError};
 use crate::error::ErrorCode;
 use crate::identity::Program;
-use crate::manifest::ProgramId;
+use crate::manifest::{Manifest, ProgramId};
 use crate::target::{Target, TargetId};
 
 /// A program and, optionally, one of its instances, one of the targets of
@@ -169,8 +170,13 @@ pub trait Platform<D, H>: Sync {
         a == b
     }
 
+    /// The manifest of the program, when it has one.
+    fn manifest(&self, program: &ProgramId) -> Option<Manifest>;
+
     /// Whether the program has a manifest.
-    fn has_manifest(&self, program: &ProgramId) -> bool;
+    fn has_manifest(&self, program: &ProgramId) -> bool {
+        self.manifest(program).is_some()
+    }
 
     /// Launches a program that has a manifest so that it publishes. Whether
     /// the launch started.
@@ -207,6 +213,33 @@ pub trait Platform<D, H>: Sync {
         &self,
         channel: Self::Channel,
     ) -> impl Future<Output = Result<Vec<Target>, SendError<Self::Error>>> + Send;
+
+    /// Makes `describe` on an open channel. A result that is not a valid
+    /// manifest leaves the outcome unknown.
+    fn describe(
+        &self,
+        channel: Self::Channel,
+    ) -> impl Future<Output = Result<Manifest, SendError<Self::Error>>> + Send;
+
+    /// Makes `call` on an open channel. The result has no fields at its top
+    /// level that start with `_`; a result that does not meet the
+    /// requirements leaves the outcome unknown.
+    fn call(
+        &self,
+        channel: Self::Channel,
+        request: Call<D, H>,
+    ) -> impl Future<Output = Result<Object, SendError<Self::Error>>> + Send;
+}
+
+/// What `describe` gave for a destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Described {
+    /// The manifest of the instance reached.
+    Instance(Manifest),
+    /// The instance answered `unsupported`: the manifest of the program,
+    /// or `None` when it has none and the sender uses its entry in the
+    /// native registry.
+    Program(Option<Manifest>),
 }
 
 /// Opens a channel and keeps it only when the receiver is the program of the
@@ -318,10 +351,9 @@ async fn deliver_on<D, H, P: Platform<D, H>>(
 /// Delivers `request` to `to`, resolving it as the core describes. With
 /// `activation.launch`, a program that has no live instance is launched;
 /// with `activation.save` too, content is saved to a file when that is what
-/// it takes to launch a program through the native registry with it. The target of
-/// the request is the one of the destination, which MUST also name the
-/// instance, and the caller MUST have it from a `targets` result of that
-/// instance, obtained by any party; without the instance it is not sent.
+/// it takes to launch a program through the native registry with it. The
+/// target of the request is the one of the destination, which MUST also
+/// name the instance; without the instance it is not sent.
 pub async fn deliver<D, H, P>(
     platform: &P,
     to: &Destination,
@@ -364,6 +396,73 @@ where
     }
 }
 
+/// Opens a channel to the instance that `to` resolves to: a live one or,
+/// with `launch`, one of a program that has a manifest, once launched. A
+/// program without a manifest is not launched: only `deliver` launches it
+/// through the native registry.
+async fn reach<D, H, P: Platform<D, H>>(
+    platform: &P,
+    to: &Destination,
+    launch: bool,
+) -> Result<(P::Instance, P::Channel), SendError<P::Error>> {
+    let program = &to.program;
+    match find(platform, to).await {
+        Found::Open(i, c) => Ok((i, c)),
+        Found::NamedFailed => Err(SendError::Unreachable),
+        Found::NoneLive(not_live) => {
+            if !(launch && platform.has_manifest(program)) {
+                return Err(SendError::Unreachable);
+            }
+            launch_and_open(platform, program, &not_live)
+                .await
+                .ok_or(SendError::Unreachable)
+        }
+    }
+}
+
+/// Describes the instance that `to` resolves to, with the instance and
+/// endpoint reached; resolution is as for [`targets`]. When the instance
+/// answers `unsupported`, the manifest of the program applies or, without
+/// one, its entry in the native registry.
+pub async fn describe<D, H, P>(
+    platform: &P,
+    to: &Destination,
+    launch: bool,
+) -> Result<(Reached, Described), SendError<P::Error>>
+where
+    P: Platform<D, H>,
+{
+    let (instance, channel) = reach(platform, to, launch).await?;
+    let reached = platform.reached(&instance);
+    match platform.describe(channel).await {
+        Ok(m) => Ok((reached, Described::Instance(m))),
+        Err(SendError::Rejected(e)) if e.code == ErrorCode::Unsupported => {
+            Ok((reached, Described::Program(platform.manifest(&to.program))))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Performs a program operation on the instance that `to` resolves to, with
+/// the instance and endpoint reached; resolution is as for [`targets`]. A
+/// target in `to` is not used: `call` names none.
+pub async fn call<D, H, P>(
+    platform: &P,
+    to: &Destination,
+    request: Call<D, H>,
+    launch: bool,
+) -> Result<(Reached, Object), SendError<P::Error>>
+where
+    D: Send,
+    H: Send,
+    P: Platform<D, H>,
+{
+    let (instance, channel) = reach(platform, to, launch).await?;
+    let reached = platform.reached(&instance);
+    let result = platform.call(channel, request).await?;
+    Ok((reached, result))
+}
+
 /// Lists the targets of the instance that `to` resolves to, with the
 /// instance and endpoint reached. With `launch`, a program that has a
 /// manifest and no live instance is launched. An instance that answers
@@ -376,19 +475,7 @@ pub async fn targets<D, H, P>(
 where
     P: Platform<D, H>,
 {
-    let program = &to.program;
-    let (instance, channel) = match find(platform, to).await {
-        Found::Open(i, c) => (i, c),
-        Found::NamedFailed => return Err(SendError::Unreachable),
-        Found::NoneLive(not_live) => {
-            if !(launch && platform.has_manifest(program)) {
-                return Err(SendError::Unreachable);
-            }
-            launch_and_open(platform, program, &not_live)
-                .await
-                .ok_or(SendError::Unreachable)?
-        }
-    };
+    let (instance, channel) = reach(platform, to, launch).await?;
     let reached = platform.reached(&instance);
     Ok((reached, listed(platform, channel).await?))
 }
@@ -519,8 +606,8 @@ mod tests {
                 Answer::Program(p) => Some(opened(true, p)),
             }
         }
-        fn has_manifest(&self, _: &ProgramId) -> bool {
-            self.manifest
+        fn manifest(&self, p: &ProgramId) -> Option<Manifest> {
+            self.manifest.then(|| Manifest::new(p.clone()))
         }
         async fn launch(&self, _: &ProgramId) -> bool {
             self.note("launch".into());
@@ -560,6 +647,20 @@ mod tests {
                     .collect()),
                 None => Err(SendError::Rejected(Error::unsupported("targets"))),
             }
+        }
+        async fn describe(&self, ch: String) -> Result<Manifest, SendError<()>> {
+            self.note(format!("describe on {ch}"));
+            if self.targets.iter().any(|(e, _)| *e == ch) {
+                let mut m = Manifest::new(program());
+                m.name = Some(ch);
+                Ok(m)
+            } else {
+                Err(SendError::Rejected(Error::unsupported("describe")))
+            }
+        }
+        async fn call(&self, ch: String, c: Call<(), ()>) -> Result<Object, SendError<()>> {
+            self.note(format!("call {} on {ch}", c.operation()));
+            Ok(c.arguments().clone())
         }
     }
 
@@ -850,5 +951,56 @@ mod tests {
         assert!(unreachable(run(targets(&registry, &to(None), true))));
         assert!(registry.log().is_empty());
         assert!(unreachable(run(targets(&p, &to(Some("cccccccc")), true))));
+    }
+
+    #[test]
+    fn describe_falls_back_to_the_program() {
+        let p = Fake {
+            targets: vec![("aaaaaaaa", vec![])],
+            ..Fake::with(&[("aaaaaaaa", Answer::Ok), ("bbbbbbbb", Answer::Ok)])
+        };
+        let (reached, d) = run(describe(&p, &to(None), false)).unwrap();
+        assert_eq!(reached.instance, "aaaaaaaa");
+        assert!(matches!(d, Described::Instance(m) if m.name.as_deref() == Some("aaaaaaaa")));
+        // `unsupported`: the manifest of the program, or none.
+        let (_, d) = run(describe(&p, &to(Some("bbbbbbbb")), false)).unwrap();
+        assert_eq!(d, Described::Program(None));
+        let p = Fake {
+            manifest: true,
+            ..Fake::with(&[("bbbbbbbb", Answer::Ok)])
+        };
+        let (_, d) = run(describe(&p, &to(None), false)).unwrap();
+        assert_eq!(d, Described::Program(Some(Manifest::new(program()))));
+    }
+
+    #[test]
+    fn call_resolves_like_targets() {
+        let args = || {
+            let mut o = Object::new();
+            o.insert("x".into(), 1.into());
+            Call::new(crate::name::Name::new("zoom").unwrap(), o).unwrap()
+        };
+        // No live instance and no manifest: not launched.
+        let p = Fake::with(&[]);
+        assert!(unreachable(run(call(&p, &to(None), args(), true))));
+        assert!(p.log().is_empty());
+        // With a manifest, launched when asked.
+        let p = Fake {
+            manifest: true,
+            after_launch: Some(("cccccccc", Answer::Ok)),
+            ..Fake::with(&[])
+        };
+        assert!(unreachable(run(call(&p, &to(None), args(), false))));
+        let (reached, result) = run(call(&p, &to(None), args(), true)).unwrap();
+        assert_eq!(reached.instance, "cccccccc");
+        assert_eq!(result.get("x"), Some(&1.into()));
+        assert_eq!(
+            p.log(),
+            ["launch", "open cccccccc", "call zoom on cccccccc"]
+        );
+        // The identity of the receiver is checked before calling.
+        let p = Fake::with(&[("aaaaaaaa", Answer::Program("org.example.Other"))]);
+        assert!(unreachable(run(call(&p, &to(None), args(), false))));
+        assert_eq!(p.log(), ["open aaaaaaaa"]);
     }
 }

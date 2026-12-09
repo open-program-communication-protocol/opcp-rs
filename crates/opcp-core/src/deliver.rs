@@ -5,9 +5,6 @@ use crate::error::Error;
 use crate::resolve::Reached;
 use crate::target::{Target, TargetId};
 
-/// Name of the operation.
-pub const DELIVER: &str = "deliver";
-
 /// Arguments of `deliver`: one or more content items, in the sender's order,
 /// and optionally the target of the destination.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,9 +36,9 @@ impl<D, H> Deliver<D, H> {
     pub fn target(&self) -> Option<&TargetId> {
         self.target.as_ref()
     }
-    /// Sets the target. A sender MUST NOT send it to an instance that has
-    /// not listed it in a `targets` result, obtained by any party;
-    /// [`crate::resolve::deliver`] sets it from the destination.
+    /// Sets the target, which a sender obtains from the `targets` results of
+    /// that instance; [`crate::resolve::deliver`] sets it from the
+    /// destination.
     pub fn with_target(mut self, target: Option<TargetId>) -> Self {
         self.target = target;
         self

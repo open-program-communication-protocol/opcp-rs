@@ -2,18 +2,22 @@
 
 mod item;
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::os::fd::OwnedFd;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use clap::{Parser, Subcommand};
 use opcp_desktop::core::{
-    Activation, Admission, Bytes as B, DELIVER, Deliver, Destination, Error, MediaRange, Outcome,
-    Program, ProgramId, Reached, Receiver, Route, SendError, TARGETS, Target, TargetId,
+    Activation, Admission, Bytes as B, Call, Content, Deliver, Described, Destination, Error,
+    ErrorCode, Manifest, MediaRange, Name, Object, Op, Outcome, Pointer, Program, ProgramId,
+    Reached, Receiver, Route, SendError, Target, TargetId,
 };
 use opcp_desktop::{Caller, Desktop, Limits, OfferOptions, ReceiverKind, SharedMimeInfo, Via};
+use serde_json::Value;
 use tokio::sync::Notify;
 
 /// Most bytes read from a handle by `listen`.
@@ -30,7 +34,7 @@ const MAX_HANDLE_READ: u64 = 64 * 1024 * 1024;
                   Items: text:STRING, data:PATH, handle:PATH (`-` is stdin), file:PATH (a local \
                   file or directory, with its media type from shared-mime-info) or location:URI. \
                   A media type goes after the kind: `handle;application/pdf:a.pdf`.\n\n\
-                  Exit status of send and targets: 0 delivered or listed, 1 rejected by the \
+                  Exit status of send, targets, describe and call: 0 done, 1 rejected by the \
                   receiver, 2 unreachable, 3 not sent or outcome unknown, 4 launched with the \
                   content without confirmation, 64 usage error."
 )]
@@ -58,6 +62,30 @@ enum Command {
         /// Exit after the first delivery taken.
         #[arg(long)]
         once: bool,
+        /// Give this manifest with `describe`, and take calls of its
+        /// operations: each is printed and answered with `{}`, its --reply
+        /// or its --fail. Its `id` must be PROGRAM.
+        #[arg(long, value_name = "FILE")]
+        manifest: Option<PathBuf>,
+        /// The result of a program operation of the manifest, as
+        /// OPERATION=JSON (repeatable).
+        #[arg(long = "reply", value_name = "OPERATION=JSON", requires = "manifest")]
+        replies: Vec<String>,
+        /// Answer a program operation of the manifest with an error, as
+        /// OPERATION=CODE or OPERATION=CODE:MESSAGE (repeatable). CODE is a
+        /// code of the core other than `unsupported_version`, or one that the
+        /// program names.
+        #[arg(
+            long = "fail",
+            value_name = "OPERATION=CODE[:MESSAGE]",
+            requires = "manifest"
+        )]
+        failures: Vec<String>,
+        /// Ask on the terminal before allowing a program operation to a
+        /// sender that is confined or whose process cannot be read. Without
+        /// it, those calls are denied.
+        #[arg(long, requires = "manifest")]
+        ask: bool,
         /// Expose a target through every endpoint (repeatable).
         #[arg(long = "target", value_name = "ID=NAME")]
         targets: Vec<String>,
@@ -74,7 +102,7 @@ enum Command {
         /// PROGRAM, PROGRAM/INSTANCE or PROGRAM/INSTANCE.KEY.
         destination: String,
         /// Deliver to this target of the instance. The destination must name
-        /// the instance, and the instance must list the target.
+        /// the instance.
         #[arg(long, value_name = "ID")]
         target: Option<String>,
         /// Items: text:STRING, data:PATH, handle:PATH (`-` is stdin),
@@ -120,6 +148,33 @@ enum Command {
         #[arg(long)]
         no_launch: bool,
     },
+    /// Print the manifest of an instance as JSON. When the instance does
+    /// not implement `describe`, print the manifest of the program or what
+    /// its entry in the native registry declares, with a notice.
+    Describe {
+        /// PROGRAM, PROGRAM/INSTANCE or PROGRAM/INSTANCE.KEY.
+        destination: String,
+        /// Do not launch the program when it has no live instance.
+        #[arg(long)]
+        no_launch: bool,
+    },
+    /// Perform a program operation and print its result as JSON.
+    Call {
+        /// PROGRAM, PROGRAM/INSTANCE or PROGRAM/INSTANCE.KEY.
+        destination: String,
+        /// Name of the program operation.
+        operation: String,
+        /// Arguments: a JSON object. Default: `{}`.
+        arguments: Option<String>,
+        /// A content item placed in the arguments, as POINTER=ITEM, where
+        /// POINTER is a JSON Pointer and ITEM is as in `send`: `--content
+        /// /file=file:a.pdf` (repeatable).
+        #[arg(long = "content", value_name = "POINTER=ITEM")]
+        content: Vec<String>,
+        /// Do not launch the program when it has no live instance.
+        #[arg(long)]
+        no_launch: bool,
+    },
     /// Print the instance that OPCP_PARENT names, as PROGRAM/INSTANCE.KEY.
     Parent,
 }
@@ -147,6 +202,10 @@ async fn main() -> ExitCode {
             max_size,
             accept,
             once,
+            manifest,
+            replies,
+            failures,
+            ask,
             targets,
             private_targets,
             part,
@@ -156,6 +215,10 @@ async fn main() -> ExitCode {
                 max_size,
                 accept,
                 once,
+                manifest,
+                replies,
+                failures,
+                ask,
                 targets,
                 private_targets,
                 part,
@@ -185,6 +248,24 @@ async fn main() -> ExitCode {
             destination,
             no_launch,
         } => targets(&desktop, &destination, !no_launch).await,
+        Command::Describe {
+            destination,
+            no_launch,
+        } => describe(&desktop, &destination, !no_launch).await,
+        Command::Call {
+            destination,
+            operation,
+            arguments,
+            content,
+            no_launch,
+        } => {
+            let request = CallRequest {
+                operation,
+                arguments,
+                content,
+            };
+            call(&desktop, &destination, request, !no_launch).await
+        }
         Command::Parent => parent(&desktop),
     }
 }
@@ -262,6 +343,98 @@ async fn targets(desktop: &Desktop, to: &str, launch: bool) -> ExitCode {
                     accepts.join(",")
                 );
             }
+            ExitCode::SUCCESS
+        }
+        Err(e) => failure(&to, e),
+    }
+}
+
+async fn describe(desktop: &Desktop, to: &str, launch: bool) -> ExitCode {
+    let to = match destination(to) {
+        Ok(d) => d,
+        Err(e) => return usage(e),
+    };
+    let json = match desktop.describe(&to, launch).await {
+        Ok((_, Described::Instance(m))) => m.to_json(),
+        Ok((_, Described::Program(Some(m)))) => {
+            notice(format_args!(
+                "the instance does not implement describe: the manifest of the program"
+            ));
+            m.to_json()
+        }
+        Ok((_, Described::Program(None))) => {
+            notice(format_args!(
+                "the instance does not implement describe and the program has no manifest: \
+                 what its entry in the native registry declares"
+            ));
+            let mut o = Object::new();
+            o.insert("id".into(), to.program.as_str().into());
+            if let Some(e) = desktop.entry(&to.program) {
+                if let Some(n) = e.name(desktop.env().locale.as_deref()) {
+                    o.insert("name".into(), n.into());
+                }
+                let ranges: Vec<Value> = e.ranges().iter().map(|r| r.to_string().into()).collect();
+                if !ranges.is_empty() {
+                    o.insert("accepts".into(), ranges.into());
+                }
+            }
+            Value::Object(o)
+        }
+        Err(e) => return failure(&to, e),
+    };
+    println!("{}", neutral_json(&json));
+    ExitCode::SUCCESS
+}
+
+struct CallRequest {
+    operation: String,
+    arguments: Option<String>,
+    content: Vec<String>,
+}
+
+async fn call(desktop: &Desktop, to: &str, request: CallRequest, launch: bool) -> ExitCode {
+    let to = match destination(to) {
+        Ok(d) => d,
+        Err(e) => return usage(e),
+    };
+    let operation = match Name::new(request.operation) {
+        Ok(n) => n,
+        Err(e) => return usage(e),
+    };
+    let arguments = match request
+        .arguments
+        .as_deref()
+        .map(serde_json::from_str::<Value>)
+    {
+        None => Object::new(),
+        Some(Ok(Value::Object(o))) => o,
+        Some(Ok(_)) => return usage("the arguments are a JSON object"),
+        Some(Err(e)) => return usage(format!("arguments: {e}")),
+    };
+    let mut call = match Call::new(operation, arguments) {
+        Ok(c) => c,
+        Err(e) => return usage(e),
+    };
+    for c in &request.content {
+        let Some((pointer, item)) = c.split_once('=') else {
+            return usage(format!("--content {c:?}: expected POINTER=ITEM"));
+        };
+        let pointer = match Pointer::parse(pointer) {
+            Ok(p) => p,
+            Err(e) => return usage(format!("--content: {e}")),
+        };
+        let item = match item::parse(item, desktop.hierarchy()) {
+            Ok(i) => i,
+            Err(e) => return usage(e),
+        };
+        call = match call.attach(pointer, item) {
+            Ok(c) => c,
+            Err(e) => return usage(format!("--content: {e}")),
+        };
+    }
+    match desktop.call(&to, call, launch).await {
+        Ok((_, result)) => {
+            println!("{}", neutral_json(&Value::Object(result)));
             ExitCode::SUCCESS
         }
         Err(e) => failure(&to, e),
@@ -384,6 +557,10 @@ struct ListenOptions {
     max_size: Option<u64>,
     accept: Vec<String>,
     once: bool,
+    manifest: Option<PathBuf>,
+    replies: Vec<String>,
+    failures: Vec<String>,
+    ask: bool,
     targets: Vec<String>,
     private_targets: Vec<String>,
     part: Vec<String>,
@@ -404,6 +581,10 @@ async fn listen(desktop: &Desktop, program: &str, options: ListenOptions) -> Exi
         max_size,
         accept,
         once,
+        manifest,
+        replies,
+        failures,
+        ask,
         targets,
         private_targets,
         part,
@@ -436,6 +617,26 @@ async fn listen(desktop: &Desktop, program: &str, options: ListenOptions) -> Exi
         Ok(t) => t,
         Err(e) => return usage(format!("--private-target: {e}")),
     };
+    let manifest = match manifest.map(|f| read_manifest(&f, &id)).transpose() {
+        Ok(m) => m,
+        Err(e) => return usage(format!("--manifest: {e}")),
+    };
+    let replies = match replies
+        .iter()
+        .map(|r| reply_arg(r, manifest.as_ref()))
+        .collect()
+    {
+        Ok(r) => r,
+        Err(e) => return usage(format!("--reply: {e}")),
+    };
+    let failures = match failures
+        .iter()
+        .map(|f| fail_arg(f, manifest.as_ref()))
+        .collect()
+    {
+        Ok(f) => f,
+        Err(e) => return usage(format!("--fail: {e}")),
+    };
     let instance = match desktop.publish(&id) {
         Ok(i) => i,
         Err(e) => {
@@ -448,6 +649,10 @@ async fn listen(desktop: &Desktop, program: &str, options: ListenOptions) -> Exi
         allow_uid,
         max_size,
         accepts,
+        manifest,
+        replies,
+        failures,
+        ask,
         targets,
         private,
         hierarchy: desktop.hierarchy().clone(),
@@ -510,6 +715,64 @@ async fn listen(desktop: &Desktop, program: &str, options: ListenOptions) -> Exi
     }
 }
 
+/// A manifest for `describe`, read as the profile reads manifests. Its `id`
+/// is the program of the instance.
+fn read_manifest(file: &std::path::Path, program: &ProgramId) -> Result<Manifest, String> {
+    let bytes = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let m = opcp_desktop::parse_manifest(&bytes)
+        .ok_or_else(|| format!("{}: not a valid manifest", file.display()))?;
+    if m.id != *program {
+        return Err(format!(
+            "{}: its id is not {}",
+            file.display(),
+            program.as_str()
+        ));
+    }
+    Ok(m)
+}
+
+/// `OPERATION=JSON`, for an operation of the manifest.
+fn reply_arg(s: &str, manifest: Option<&Manifest>) -> Result<(String, Object), String> {
+    let (op, json) = s
+        .split_once('=')
+        .ok_or_else(|| format!("{s:?}: expected OPERATION=JSON"))?;
+    if manifest.and_then(|m| m.operation(op)).is_none() {
+        return Err(format!("{op:?} is not an operation of the manifest"));
+    }
+    match serde_json::from_str(json) {
+        Ok(Value::Object(o)) => {
+            opcp_desktop::core::call::check_fields(&o)
+                .map_err(|k| format!("{s:?}: the field {k:?} is not a name"))?;
+            Ok((op.to_owned(), o))
+        }
+        _ => Err(format!("{s:?}: the result is a JSON object")),
+    }
+}
+
+/// `OPERATION=CODE[:MESSAGE]`, for an operation of the manifest.
+fn fail_arg(s: &str, manifest: Option<&Manifest>) -> Result<(String, Error), String> {
+    let (op, rest) = s
+        .split_once('=')
+        .ok_or_else(|| format!("{s:?}: expected OPERATION=CODE[:MESSAGE]"))?;
+    if manifest.and_then(|m| m.operation(op)).is_none() {
+        return Err(format!("{op:?} is not an operation of the manifest"));
+    }
+    let (code, message) = match rest.split_once(':') {
+        Some((c, m)) => (c, Some(m)),
+        None => (rest, None),
+    };
+    let code = ErrorCode::ALL
+        .into_iter()
+        .find(|c| c.as_str() == code && *c != ErrorCode::UnsupportedVersion)
+        .or_else(|| ErrorCode::program(code))
+        .ok_or_else(|| format!("{code:?} is not a code that a program can give"))?;
+    let error = match message {
+        Some(m) => Error::with_message(code, m),
+        None => Error::new(code),
+    };
+    Ok((op.to_owned(), error))
+}
+
 async fn terminated() {
     match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
         Ok(mut s) => {
@@ -524,6 +787,14 @@ struct Printer {
     allow_uid: Vec<u32>,
     max_size: Option<u64>,
     accepts: Vec<MediaRange>,
+    /// Given with `describe`; its operations are taken with `call`.
+    manifest: Option<Manifest>,
+    /// Results of program operations; `{}` for the others.
+    replies: HashMap<String, Object>,
+    /// Errors of program operations, before `replies`.
+    failures: HashMap<String, Error>,
+    /// Ask on the terminal.
+    ask: bool,
     /// Listed through every endpoint.
     targets: Vec<Target>,
     /// Listed only through unlisted endpoints.
@@ -544,8 +815,52 @@ impl Printer {
 }
 
 impl Receiver<Caller, Bytes, OwnedFd> for Printer {
-    fn implements(&self, operation: &str) -> bool {
-        operation == DELIVER || operation == TARGETS
+    fn implements(&self, _: &Caller, op: &Op<'_>) -> bool {
+        match op {
+            Op::Deliver | Op::Targets => true,
+            Op::Describe => self.manifest.is_some(),
+            Op::Call(n) => self
+                .manifest
+                .as_ref()
+                .is_some_and(|m| m.operation(n.as_str()).is_some()),
+        }
+    }
+
+    async fn describe(&self, _: &Caller) -> Result<Manifest, Error> {
+        self.manifest
+            .clone()
+            .ok_or_else(|| Error::unsupported("describe"))
+    }
+
+    async fn ask(&self, caller: &Caller, op: &Op<'_>) -> bool {
+        let question = format!("allow {op} to {}? [y/N] ", who(caller));
+        if !self.ask {
+            notice(format_args!("{op} denied without asking: {}", who(caller)));
+            return false;
+        }
+        tokio::task::spawn_blocking(move || ask_terminal(&question).unwrap_or(false))
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn call(&self, caller: &Caller, request: Call<Bytes, OwnedFd>) -> Result<Object, Error> {
+        let (name, arguments, content) = request.into_parts();
+        let mut lines = vec![
+            format!("{} from {}", Op::Call(&name), who(caller)),
+            format!(
+                "  arguments: {}",
+                neutral_json_line(&Value::Object(arguments))
+            ),
+        ];
+        for m in content {
+            lines.push(show_item(&format!("  [{}]", m.pointer), m.content).await?);
+        }
+        print_lines(&lines);
+        self.taken.notify_one();
+        if let Some(e) = self.failures.get(name.as_str()) {
+            return Err(e.clone());
+        }
+        Ok(self.replies.get(name.as_str()).cloned().unwrap_or_default())
     }
 
     async fn targets(&self, caller: &Caller) -> Result<Vec<Target>, Error> {
@@ -555,14 +870,14 @@ impl Receiver<Caller, Bytes, OwnedFd> for Printer {
     fn admit(&self, caller: &Caller, req: &Admission<'_>) -> Result<(), Error> {
         let peer = &caller.peer;
         if !self.allow_uid.contains(&peer.uid) {
-            notice(format_args!("{} denied: uid {}", req.operation, peer.uid));
+            notice(format_args!("{} denied: uid {}", req.op, peer.uid));
             return Err(Error::denied("user not allowed"));
         }
         if let (Some(max), Some(n)) = (self.max_size, req.declared_size) {
             if n > max {
                 notice(format_args!(
                     "{} too large: {n} bytes declared, {max} allowed",
-                    req.operation
+                    req.op
                 ));
                 return Err(Error::too_large(format!("at most {max} bytes")));
             }
@@ -589,51 +904,14 @@ impl Receiver<Caller, Bytes, OwnedFd> for Printer {
                 c.media_type()
             )));
         }
-        let mut lines = vec![describe(caller, request.target())];
+        let target = request.target().map_or(String::new(), |t| {
+            format!(" target {:?}", neutral(t.as_str()))
+        });
+        let mut lines = vec![format!("deliver from {}{target}", who(caller))];
         for (i, c) in request.into_content().into_iter().enumerate() {
-            let mut line = format!("  [{i}] {}", c.media_type());
-            if let Some(f) = c.filename() {
-                line += &format!(" filename={:?}", neutral(f.as_str()));
-            }
-            if let Some(l) = c.location() {
-                line += &format!(" location={}", l.as_str());
-            }
-            let text = c.media_type().type_() == "text";
-            match c.into_bytes() {
-                Some(B::Text(t)) => line += &format!(" text: {}", preview(t.as_bytes(), true)),
-                Some(B::Data(d)) => {
-                    line += &format!(" data ({} bytes): {}", d.len(), preview(&d, text))
-                }
-                Some(B::Handle(fd)) => {
-                    let kind = item::file_kind(&fd);
-                    // A handle may be a stream that never ends: read it apart
-                    // from the other requests, and only so much of it.
-                    let bytes = tokio::task::spawn_blocking(move || {
-                        let mut bytes = Vec::new();
-                        std::fs::File::from(fd)
-                            .take(MAX_HANDLE_READ)
-                            .read_to_end(&mut bytes)
-                            .map(|_| bytes)
-                    })
-                    .await
-                    .expect("reader panicked")
-                    .map_err(|e| Error::failed(format!("reading handle: {e}")))?;
-                    line += &format!(
-                        " handle ({kind}, {} bytes): {}",
-                        bytes.len(),
-                        preview(&bytes, text)
-                    );
-                }
-                None => {}
-            }
-            lines.push(line);
+            lines.push(show_item(&format!("  [{i}]"), c).await?);
         }
-        {
-            use std::io::Write;
-            let mut out = std::io::stdout().lock();
-            let _ = writeln!(out, "{}", lines.join("\n"));
-            let _ = out.flush();
-        }
+        print_lines(&lines);
         self.taken.notify_one();
         Ok(())
     }
@@ -646,7 +924,67 @@ fn notice(args: std::fmt::Arguments<'_>) {
     let _ = writeln!(std::io::stderr(), "opcp: {args}");
 }
 
-fn describe(caller: &Caller, target: Option<&TargetId>) -> String {
+/// One line for a content item, reading its handle.
+async fn show_item(label: &str, c: Content<Bytes, OwnedFd>) -> Result<String, Error> {
+    let mut line = format!("{label} {}", c.media_type());
+    if let Some(f) = c.filename() {
+        line += &format!(" filename={:?}", neutral(f.as_str()));
+    }
+    if let Some(l) = c.location() {
+        line += &format!(" location={}", l.as_str());
+    }
+    let text = c.media_type().type_() == "text";
+    match c.into_bytes() {
+        Some(B::Text(t)) => line += &format!(" text: {}", preview(t.as_bytes(), true)),
+        Some(B::Data(d)) => line += &format!(" data ({} bytes): {}", d.len(), preview(&d, text)),
+        Some(B::Handle(fd)) => {
+            let kind = item::file_kind(&fd);
+            // A handle may be a stream that never ends: read it apart from
+            // the other requests, and only so much of it.
+            let bytes = tokio::task::spawn_blocking(move || {
+                let mut bytes = Vec::new();
+                std::fs::File::from(fd)
+                    .take(MAX_HANDLE_READ)
+                    .read_to_end(&mut bytes)
+                    .map(|_| bytes)
+            })
+            .await
+            .expect("reader panicked")
+            .map_err(|e| Error::failed(format!("reading handle: {e}")))?;
+            line += &format!(
+                " handle ({kind}, {} bytes): {}",
+                bytes.len(),
+                preview(&bytes, text)
+            );
+        }
+        None => {}
+    }
+    Ok(line)
+}
+
+fn print_lines(lines: &[String]) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{}", lines.join("\n"));
+    let _ = out.flush();
+}
+
+/// Asks on the controlling terminal; `None` when there is none.
+fn ask_terminal(question: &str) -> Option<bool> {
+    use std::io::{BufRead, Write};
+    let mut tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .ok()?;
+    tty.write_all(question.as_bytes()).ok()?;
+    let mut answer = String::new();
+    std::io::BufReader::new(tty).read_line(&mut answer).ok()?;
+    Some(matches!(answer.trim(), "y" | "Y" | "yes"))
+}
+
+/// The sender of a request, for people.
+fn who(caller: &Caller) -> String {
     let peer = &caller.peer;
     let pid = peer.pid.map_or("?".into(), |p| p.to_string());
     let program = match &peer.program {
@@ -661,13 +999,39 @@ fn describe(caller: &Caller, target: Option<&TargetId>) -> String {
         Via::Published => "published".to_owned(),
         Via::Unlisted(key) => format!("unlisted {key}"),
     };
-    let target = target.map_or(String::new(), |t| {
-        format!(" target {:?}", neutral(t.as_str()))
-    });
     format!(
-        "deliver from uid {} pid {pid} program {program} exe {exe} via {via}{target}",
+        "uid {} pid {pid} program {program} exe {exe} via {via}",
         peer.uid
     )
+}
+
+/// A character that is escaped when untrusted text is displayed: control
+/// and bidirectional formatting characters.
+fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// JSON with the characters that [`hidden`] names escaped as `\uXXXX`,
+/// which keeps it valid: they can only be inside strings.
+fn neutral_json(v: &Value) -> String {
+    escape_hidden(&serde_json::to_string_pretty(v).expect("JSON serializes"))
+}
+
+fn neutral_json_line(v: &Value) -> String {
+    escape_hidden(&serde_json::to_string(v).expect("JSON serializes"))
+}
+
+fn escape_hidden(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if hidden(c) && c != '\n' {
+                format!("\\u{:04x}", u32::from(c))
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
 }
 
 /// Untrusted text with control and bidirectional formatting characters
@@ -675,7 +1039,7 @@ fn describe(caller: &Caller, target: Option<&TargetId>) -> String {
 fn neutral(s: &str) -> String {
     s.chars()
         .map(|c| {
-            if c.is_control() || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+            if hidden(c) {
                 c.escape_unicode().to_string()
             } else {
                 c.to_string()

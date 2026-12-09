@@ -1,15 +1,17 @@
 //! The JSON form of the arguments and errors, as this binding carries them.
 //!
-//! In the arguments, `data` is the integer of a later multipart part and
-//! `handle` is the position of a file descriptor in the `SCM_RIGHTS` message.
+//! In a marked content item, `data` is the integer of a later multipart part
+//! and `handle` is the position of a file descriptor in the `SCM_RIGHTS`
+//! message.
 
 use std::collections::BTreeSet;
 use std::fmt;
 
+use opcp_core::call::check_fields;
 use opcp_core::target::check_distinct;
 use opcp_core::{
-    Bytes, Content, Deliver, Error, ErrorCode, Filename, Location, MediaRange, MediaType, Target,
-    TargetId,
+    Bytes, Call, Content, Deliver, Error, ErrorCode, Filename, Location, Marked, MediaRange,
+    MediaType, Name, Object, Pointer, Target, TargetId,
 };
 use serde::de::{self, DeserializeOwned, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -226,11 +228,24 @@ impl From<&Error> for WireError {
 }
 
 impl From<WireError> for Error {
+    /// For an operation of the core: a code that is not of the core is
+    /// `failed`.
     fn from(e: WireError) -> Self {
         Error {
             code: ErrorCode::from_code(&e.code),
             message: e.message,
             versions: e.versions,
+        }
+    }
+}
+
+impl WireError {
+    /// For a program operation: also the codes that a program can name.
+    pub fn into_program_error(self) -> Error {
+        Error {
+            code: ErrorCode::from_program_code(&self.code),
+            message: self.message,
+            versions: self.versions,
         }
     }
 }
@@ -300,25 +315,211 @@ impl WireContent {
     }
 }
 
-impl WireDeliver {
-    pub fn into_core(self) -> Result<Deliver<u64, u64>, Error> {
-        let content = self
-            .content
-            .into_iter()
-            .map(WireContent::into_core)
-            .collect::<Result<Vec<_>, _>>()?;
-        let target = self
-            .target
-            .map(TargetId::new)
-            .transpose()
-            .map_err(|e| Error::invalid(e.to_string()))?;
-        let d = Deliver::new(content)
-            .map_err(|e| Error::invalid(e.to_string()))?
-            .with_target(target);
-        d.check_handles()
-            .map_err(|e| Error::invalid(e.to_string()))?;
-        Ok(d)
+/// Whether a JSON object has the members of a content item with bytes that
+/// a request marks: `data` or `handle`, whatever their values.
+fn has_marked_bytes(v: &Value) -> bool {
+    v.as_object()
+        .is_some_and(|o| o.contains_key("data") || o.contains_key("handle"))
+}
+
+/// The content items that a request marks: for each pointer of the
+/// `content` part, the object it identifies in the arguments, which has
+/// `data` or `handle`. Two pointers to the same value, a pointer that
+/// identifies nothing or something else, and an item that is not a valid
+/// content item make the request `invalid`, and so do two items with the
+/// same `data` or the same handle.
+pub fn marked(arguments: &Value, pointers: &[String]) -> Result<Vec<Marked<u64, u64>>, Error> {
+    let mut seen = BTreeSet::new();
+    let mut handles = BTreeSet::new();
+    let mut data = BTreeSet::new();
+    let mut out = Vec::with_capacity(pointers.len());
+    for p in pointers {
+        let pointer = Pointer::parse(p).map_err(|e| Error::invalid(e.to_string()))?;
+        let value = pointer
+            .get(arguments)
+            .filter(|v| has_marked_bytes(v))
+            .ok_or_else(|| {
+                Error::invalid(format!(
+                    "{p:?} does not identify an item with data or handle"
+                ))
+            })?;
+        if !seen.insert(pointer.clone()) {
+            return Err(Error::invalid(format!("{p:?} marks the same item twice")));
+        }
+        let content = serde_json::from_value::<WireContent>(value.clone())
+            .map_err(|e| Error::invalid(format!("{p}: {e}")))?
+            .into_core()
+            .map_err(|e| Error::invalid(format!("{p}: {}", e.message.unwrap_or_default())))?;
+        match content.bytes() {
+            Some(Bytes::Handle(h)) if !handles.insert(*h) => {
+                return Err(Error::invalid(
+                    "two content items must not refer to the same handle",
+                ));
+            }
+            Some(Bytes::Data(d)) if !data.insert(*d) => {
+                return Err(Error::invalid(
+                    "two marked content items must not have the same data",
+                ));
+            }
+            Some(Bytes::Handle(_) | Bytes::Data(_)) => {}
+            _ => {
+                return Err(Error::invalid(format!(
+                    "{p}: data or handle must be an integer"
+                )));
+            }
+        }
+        out.push(Marked { pointer, content });
     }
+    Ok(out)
+}
+
+/// The arguments of `deliver`, with its marked items in place. An item of
+/// `content` that has `data` or `handle` and that the request does not mark
+/// makes it `invalid`. Marked items elsewhere are in fields that are
+/// ignored, and are dropped.
+pub fn deliver_from<D, H>(
+    arguments: Value,
+    marked: Vec<Marked<D, H>>,
+) -> Result<Deliver<D, H>, Error> {
+    let wire: WireDeliver = serde_json::from_value(arguments.clone())
+        .map_err(|e| Error::invalid(format!("arguments: {e}")))?;
+    let mut marked: Vec<Option<Marked<D, H>>> = marked.into_iter().map(Some).collect();
+    let raw = arguments["content"].as_array().cloned().unwrap_or_default();
+    let mut content = Vec::with_capacity(wire.content.len());
+    for (i, item) in wire.content.into_iter().enumerate() {
+        let at = Pointer::root().push("content").push(i.to_string());
+        let slot = marked
+            .iter_mut()
+            .find(|m| m.as_ref().is_some_and(|m| m.pointer == at));
+        match slot.and_then(Option::take) {
+            Some(m) => content.push(m.content),
+            None if has_marked_bytes(&raw[i]) => {
+                return Err(Error::invalid(format!(
+                    "{at}: an item with data or handle that the request does not mark"
+                )));
+            }
+            None => content.push(item.into_core()?.try_map(
+                |_| Err(Error::invalid("unmarked data")),
+                |_| Err(Error::invalid("unmarked handle")),
+            )?),
+        }
+    }
+    let target = wire
+        .target
+        .map(TargetId::new)
+        .transpose()
+        .map_err(|e| Error::invalid(e.to_string()))?;
+    Ok(Deliver::new(content)
+        .map_err(|e| Error::invalid(e.to_string()))?
+        .with_target(target))
+}
+
+/// The arguments of `call`: a JSON object whose top-level fields are names.
+/// The fields that start with `_` are removed, and with them the marked
+/// items inside them.
+pub fn call_from<D, H>(
+    operation: Name,
+    arguments: Value,
+    marked: Vec<Marked<D, H>>,
+) -> Result<Call<D, H>, Error> {
+    let Value::Object(mut arguments) = arguments else {
+        return Err(Error::invalid("the arguments are a JSON object"));
+    };
+    check_fields(&arguments)
+        .map_err(|k| Error::invalid(format!("the field {k:?} is not a name")))?;
+    opcp_core::call::strip_reserved(&mut arguments);
+    let marked = marked
+        .into_iter()
+        .filter(|m| {
+            m.pointer
+                .tokens()
+                .first()
+                .is_some_and(|k| arguments.contains_key(k))
+        })
+        .collect();
+    Ok(Call::received(operation, arguments, marked))
+}
+
+/// Takes the bytes out of content items, replacing them by indices: the
+/// arguments with each marked item in its place, the pointers to them, the
+/// data and the handles.
+#[derive(Debug)]
+pub struct Outgoing<D, H> {
+    pub arguments: Value,
+    pub pointers: Vec<String>,
+    pub data: Vec<D>,
+    pub handles: Vec<H>,
+}
+
+impl<D, H> Outgoing<D, H> {
+    fn index(&mut self, c: Content<D, H>) -> IndexedContent {
+        let (data, handles) = (&mut self.data, &mut self.handles);
+        c.try_map::<_, _, std::convert::Infallible>(
+            |d| {
+                data.push(d);
+                Ok(data.len() as u64 - 1)
+            },
+            |h| {
+                handles.push(h);
+                Ok(handles.len() as u64 - 1)
+            },
+        )
+        .unwrap_or_else(|e| match e {})
+    }
+
+    fn empty(arguments: Value) -> Self {
+        Self {
+            arguments,
+            pointers: Vec::new(),
+            data: Vec::new(),
+            handles: Vec::new(),
+        }
+    }
+
+    /// `deliver`: items with `data` or `handle` are marked as
+    /// `/content/<i>`.
+    pub fn deliver(request: Deliver<D, H>) -> Self {
+        let target = request.target().map(|t| t.as_str().to_owned());
+        let mut out = Self::empty(Value::Null);
+        let mut content = Vec::new();
+        for (i, c) in request.into_content().into_iter().enumerate() {
+            if matches!(c.bytes(), Some(Bytes::Data(_) | Bytes::Handle(_))) {
+                out.pointers.push(format!("/content/{i}"));
+            }
+            content.push(WireContent::from_core(&out.index(c)));
+        }
+        out.arguments =
+            serde_json::to_value(WireDeliver { content, target }).expect("arguments serialize");
+        out
+    }
+
+    /// `call`: each attached item is written at its pointer, and marked
+    /// when it has `data` or `handle`.
+    pub fn call(request: Call<D, H>) -> (Name, Self) {
+        let (name, arguments, content) = request.into_parts();
+        let mut out = Self::empty(Value::Object(arguments));
+        for Marked { pointer, content } in content {
+            if matches!(content.bytes(), Some(Bytes::Data(_) | Bytes::Handle(_))) {
+                out.pointers.push(pointer.to_string());
+            }
+            let item = WireContent::from_core(&out.index(content));
+            let item = serde_json::to_value(item).expect("content serializes");
+            let placed = pointer.set(&mut out.arguments, item);
+            debug_assert!(placed, "attach checked the place");
+        }
+        (name, out)
+    }
+}
+
+/// The result of a program operation as the sender reads it: a JSON object
+/// whose top-level fields are names, without those that start with `_`.
+pub fn call_result(body: &[u8]) -> Result<Object, String> {
+    let Value::Object(mut o) = ijson(body)? else {
+        return Err("not a JSON object".into());
+    };
+    check_fields(&o).map_err(|k| format!("the field {k:?} is not a name"))?;
+    opcp_core::call::strip_reserved(&mut o);
+    Ok(o)
 }
 
 #[cfg(test)]
@@ -326,9 +527,17 @@ mod tests {
     use super::*;
 
     fn parse(json: &str) -> Result<Deliver<u64, u64>, Error> {
-        ijson_object::<WireDeliver>(json.as_bytes())
-            .map_err(Error::invalid)?
-            .into_core()
+        parse_marked(json, &[])
+    }
+
+    fn parse_marked(json: &str, pointers: &[&str]) -> Result<Deliver<u64, u64>, Error> {
+        let v = ijson(json.as_bytes()).map_err(Error::invalid)?;
+        if !v.is_object() {
+            return Err(Error::invalid("not an object"));
+        }
+        let pointers: Vec<String> = pointers.iter().map(|p| p.to_string()).collect();
+        let m = marked(&v, &pointers)?;
+        deliver_from(v, m)
     }
 
     #[test]
@@ -422,10 +631,133 @@ mod tests {
 
     #[test]
     fn reads_items_and_ignores_unknown_fields() {
-        let d = parse(r#"{"content":[{"media_type":"text/plain","text":"hi","future":1},{"media_type":"application/pdf","handle":0,"location":"file:///a.pdf","filename":"a.pdf"}],"x":true}"#).unwrap();
+        let json = r#"{"content":[{"media_type":"text/plain","text":"hi","future":1},{"media_type":"application/pdf","handle":0,"location":"file:///a.pdf","filename":"a.pdf"}],"x":true}"#;
+        let d = parse_marked(json, &["/content/1"]).unwrap();
         assert_eq!(d.content().len(), 2);
         assert_eq!(d.content()[0].bytes(), Some(&Bytes::Text("hi".into())));
         assert_eq!(d.content()[1].bytes(), Some(&Bytes::Handle(0)));
+        // Unmarked, the item with a handle makes the request invalid.
+        assert_eq!(parse(json).unwrap_err().code, ErrorCode::Invalid);
+    }
+
+    #[test]
+    fn marks() {
+        let two = r#"{"content":[{"media_type":"text/plain","data":0},{"media_type":"text/plain","handle":0}],"x":{"media_type":"text/plain","data":1}}"#;
+        let d = parse_marked(two, &["/content/0", "/content/1"]).unwrap();
+        assert_eq!(d.content()[0].bytes(), Some(&Bytes::Data(0)));
+        // Marks in ignored fields are dropped.
+        let d = parse_marked(two, &["/x", "/content/1", "/content/0"]).unwrap();
+        assert_eq!(d.content().len(), 2);
+        for bad in [
+            // One item left unmarked.
+            &["/content/0"][..],
+            // The same item twice.
+            &["/content/0", "/content/1", "/content/0"],
+            // Pointers to nothing, to something without data or handle, or
+            // malformed.
+            &["/content/0", "/content/1", "/content/2"],
+            &["/content/0", "/content/1", "/content"],
+            &["/content/0", "/content/1", ""],
+            &["/content/0", "/content/01"],
+            &["content/0", "/content/1"],
+        ] {
+            assert_eq!(
+                parse_marked(two, bad).unwrap_err().code,
+                ErrorCode::Invalid,
+                "{bad:?}"
+            );
+        }
+        for bad in [
+            r#"{"content":[{"media_type":"text/plain","data":null,"location":"file:///a"}]}"#,
+            r#"{"content":[{"media_type":"text/plain","data":"0"}]}"#,
+            r#"{"content":[{"media_type":"text/plain","handle":0,"text":"x"}]}"#,
+            r#"{"content":[{"media_type":"text/plain","handle":0},{"media_type":"text/plain","handle":0}]}"#,
+            r#"{"content":[{"media_type":"text/plain","data":0},{"media_type":"text/plain","data":0}]}"#,
+        ] {
+            let all: Vec<String> = (0..2).map(|i| format!("/content/{i}")).collect();
+            let n = ijson(bad.as_bytes()).unwrap()["content"]
+                .as_array()
+                .unwrap()
+                .len();
+            let ptrs: Vec<&str> = all[..n].iter().map(String::as_str).collect();
+            assert_eq!(
+                parse_marked(bad, &ptrs).unwrap_err().code,
+                ErrorCode::Invalid,
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn call_arguments() {
+        let name = Name::new("export").unwrap();
+        let v = ijson(br#"{"file":{"media_type":"application/pdf","handle":0},"_meta":{"media_type":"text/plain","data":0},"n":1}"#).unwrap();
+        let m = marked(&v, &["/file".into(), "/_meta".into()]).unwrap();
+        let c = call_from(name.clone(), v, m).unwrap();
+        assert_eq!(c.arguments().len(), 2);
+        assert!(!c.arguments().contains_key("_meta"));
+        assert_eq!(c.content().len(), 1);
+        assert_eq!(
+            c.content_at("/file").unwrap().bytes(),
+            Some(&Bytes::Handle(0))
+        );
+        // Not marked: just data of the program.
+        let v = ijson(br#"{"x":{"data":0}}"#).unwrap();
+        assert!(call_from::<u64, u64>(name.clone(), v, vec![]).is_ok());
+        let v = ijson(br#"{"a b":1}"#).unwrap();
+        assert_eq!(
+            call_from::<u64, u64>(name.clone(), v, vec![])
+                .unwrap_err()
+                .code,
+            ErrorCode::Invalid
+        );
+        assert!(call_from::<u64, u64>(name, Value::Array(vec![]), vec![]).is_err());
+    }
+
+    #[test]
+    fn outgoing() {
+        let mt = || MediaType::parse("text/plain").unwrap();
+        let d = Deliver::new(vec![
+            Content::text(mt(), "a").unwrap(),
+            Content::<&str, i32>::handle(mt(), 7).unwrap(),
+            Content::data(mt(), "bytes").unwrap(),
+        ])
+        .unwrap();
+        let out = Outgoing::deliver(d);
+        assert_eq!(out.pointers, ["/content/1", "/content/2"]);
+        assert_eq!((out.data, out.handles), (vec!["bytes"], vec![7]));
+        assert_eq!(out.arguments["content"][1]["handle"], 0);
+        assert_eq!(out.arguments["content"][2]["data"], 0);
+
+        let args = ijson(br#"{"files":[null,null],"n":1}"#)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .clone();
+        let p = |s: &str| Pointer::parse(s).unwrap();
+        let c = Call::new(Name::new("merge").unwrap(), args)
+            .unwrap()
+            .attach(
+                p("/files/1"),
+                Content::<&str, i32>::handle(mt(), 3).unwrap(),
+            )
+            .unwrap()
+            .attach(p("/files/0"), Content::text(mt(), "inline").unwrap())
+            .unwrap();
+        let (name, out) = Outgoing::call(c);
+        assert_eq!(name.as_str(), "merge");
+        assert_eq!(out.pointers, ["/files/1"]);
+        assert_eq!(out.arguments["files"][1]["handle"], 0);
+        assert_eq!(out.arguments["files"][0]["text"], "inline");
+    }
+
+    #[test]
+    fn results() {
+        let r = call_result(br#"{"ok":true,"_meta":1}"#).unwrap();
+        assert_eq!(Value::Object(r), serde_json::json!({"ok": true}));
+        for bad in [&br#"[]"#[..], br#"{"a b":1}"#, br#"{"a":1,"a":1}"#, b""] {
+            assert!(call_result(bad).is_err());
+        }
     }
 
     #[test]

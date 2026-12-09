@@ -1,11 +1,13 @@
-//! `multipart/form-data` (RFC 7578) encoding for requests with `data`.
+//! `multipart/form-data` (RFC 7578) encoding for requests that mark content
+//! items with `data` or `handle`.
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 
 use bytes::{BufMut, Bytes, BytesMut};
 
-/// A multipart body: the `arguments` part and one part per `data`, in order.
+/// A multipart body: the `arguments` part, the `content` part and one part
+/// per `data`, in order.
 #[derive(Debug)]
 pub struct Multipart {
     pub boundary: String,
@@ -18,19 +20,24 @@ impl Multipart {
     }
 }
 
-/// Encodes the arguments and the data parts. Part `i` of `data` is named `i`.
-pub fn encode(arguments: &[u8], data: &[Bytes]) -> Multipart {
+/// Encodes the arguments, the pointers to the marked content items and the
+/// data parts. Part `i` of `data` is named `i`.
+pub fn encode(arguments: &[u8], content: &[u8], data: &[Bytes]) -> Multipart {
     let boundary = loop {
         let b = random_boundary();
         let needle = b.as_bytes();
-        let clash = std::iter::once(arguments)
+        let clash = [arguments, content]
+            .into_iter()
             .chain(data.iter().map(|d| d.as_ref()))
             .any(|p| contains(p, needle));
         if !clash {
             break b;
         }
     };
-    let len = arguments.len() + data.iter().map(Bytes::len).sum::<usize>() + (data.len() + 1) * 160;
+    let len = arguments.len()
+        + content.len()
+        + data.iter().map(Bytes::len).sum::<usize>()
+        + (data.len() + 2) * 160;
     let mut out = BytesMut::with_capacity(len);
     part(
         &mut out,
@@ -39,6 +46,7 @@ pub fn encode(arguments: &[u8], data: &[Bytes]) -> Multipart {
         "application/json",
         arguments,
     );
+    part(&mut out, &boundary, "content", "application/json", content);
     for (i, d) in data.iter().enumerate() {
         part(
             &mut out,
@@ -87,10 +95,15 @@ mod tests {
 
     #[test]
     fn layout() {
-        let m = encode(b"{}", &[Bytes::from_static(b"AB"), Bytes::from_static(b"")]);
+        let m = encode(
+            b"{}",
+            b"[]",
+            &[Bytes::from_static(b"AB"), Bytes::from_static(b"")],
+        );
         let b = &m.boundary;
         let expected = format!(
             "--{b}\r\nContent-Disposition: form-data; name=\"arguments\"\r\nContent-Type: application/json\r\n\r\n{{}}\r\n\
+             --{b}\r\nContent-Disposition: form-data; name=\"content\"\r\nContent-Type: application/json\r\n\r\n[]\r\n\
              --{b}\r\nContent-Disposition: form-data; name=\"0\"\r\nContent-Type: application/octet-stream\r\n\r\nAB\r\n\
              --{b}\r\nContent-Disposition: form-data; name=\"1\"\r\nContent-Type: application/octet-stream\r\n\r\n\r\n\
              --{b}--\r\n"

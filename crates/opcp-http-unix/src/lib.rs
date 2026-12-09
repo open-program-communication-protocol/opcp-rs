@@ -15,7 +15,9 @@ mod status;
 mod syntax;
 pub mod wire;
 
-pub use client::{Channel, ClientError, OutgoingDeliver, deliver, is_absent};
+pub use client::{Channel, ClientError, OutgoingCall, OutgoingDeliver, deliver, is_absent};
 pub use fd::MAX_HANDLES;
-pub use server::{Endpoint, IncomingDeliver, Limits, PeerIdentity, serve, serve_connection};
+pub use server::{
+    Endpoint, IncomingCall, IncomingDeliver, Limits, PeerIdentity, serve, serve_connection,
+};
 pub use syntax::VERSION_HEADER;

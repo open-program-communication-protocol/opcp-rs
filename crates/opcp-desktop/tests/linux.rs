@@ -13,7 +13,7 @@ use bytes::Bytes;
 use opcp_desktop::core::{Activation, Route};
 use opcp_desktop::core::{
     Content, Deliver, Destination, Error, Location, MediaRange, MediaType, Outcome, Program,
-    ProgramId, Reached, Receiver, SendError, TARGETS, Target, TargetId,
+    ProgramId, Reached, Receiver, SendError, Target, TargetId,
 };
 use opcp_desktop::{Caller, Desktop, Env, Limits, OfferOptions, ReceiverKind, Via};
 
@@ -633,8 +633,11 @@ impl Panels {
 }
 
 impl Receiver<Caller, Bytes, OwnedFd> for Panels {
-    fn implements(&self, operation: &str) -> bool {
-        operation == opcp_desktop::core::DELIVER || operation == TARGETS
+    fn implements(&self, _: &Caller, op: &opcp_desktop::core::Op<'_>) -> bool {
+        matches!(
+            op,
+            opcp_desktop::core::Op::Deliver | opcp_desktop::core::Op::Targets
+        )
     }
     async fn deliver(
         &self,
@@ -1236,8 +1239,11 @@ async fn duplicates_are_offered_as_one() {
 /// A receiver whose `targets` takes longer than any sender waits.
 struct Slow;
 impl Receiver<Caller, Bytes, OwnedFd> for Slow {
-    fn implements(&self, operation: &str) -> bool {
-        operation == opcp_desktop::core::DELIVER || operation == TARGETS
+    fn implements(&self, _: &Caller, op: &opcp_desktop::core::Op<'_>) -> bool {
+        matches!(
+            op,
+            opcp_desktop::core::Op::Deliver | opcp_desktop::core::Op::Targets
+        )
     }
     async fn deliver(&self, _: &Caller, _: Deliver<Bytes, OwnedFd>) -> Result<(), Error> {
         Ok(())
@@ -1286,4 +1292,243 @@ async fn slow_targets_do_not_delay_the_others() {
         .map(|o| o.destination.target.as_ref().unwrap().as_str())
         .collect();
     assert_eq!(targets, ["shared"]);
+}
+
+// ---- describe, call and permissions ----
+
+/// A receiver with a manifest and one program operation, `echo`, which
+/// answers its arguments. `deny` makes it deny `echo` itself; `answer` is
+/// what the user answers when asked.
+#[derive(Default)]
+struct Tools {
+    id: Option<&'static str>,
+    deny: bool,
+    answer: bool,
+    asked: Mutex<u32>,
+    calls: Mutex<u32>,
+}
+
+impl Receiver<Caller, Bytes, OwnedFd> for Tools {
+    fn implements(&self, _: &Caller, op: &opcp_desktop::core::Op<'_>) -> bool {
+        use opcp_desktop::core::Op;
+        match op {
+            Op::Call(n) => n.as_str() == "echo",
+            _ => true,
+        }
+    }
+    fn permission(
+        &self,
+        _: &Caller,
+        op: &opcp_desktop::core::Op<'_>,
+    ) -> opcp_desktop::core::Decision {
+        if self.deny && matches!(op, opcp_desktop::core::Op::Call(_)) {
+            opcp_desktop::core::Decision::Deny
+        } else {
+            opcp_desktop::core::Decision::Allow
+        }
+    }
+    async fn ask(&self, _: &Caller, _: &opcp_desktop::core::Op<'_>) -> bool {
+        *self.asked.lock().unwrap() += 1;
+        self.answer
+    }
+    async fn describe(&self, _: &Caller) -> Result<opcp_desktop::core::Manifest, Error> {
+        let mut m = opcp_desktop::core::Manifest::new(id(self.id.unwrap_or(APP)));
+        let echo = opcp_desktop::core::Name::new("echo").unwrap();
+        m.operations
+            .push(opcp_desktop::core::Operation::new(echo).unwrap());
+        Ok(m)
+    }
+    async fn targets(&self, _: &Caller) -> Result<Vec<Target>, Error> {
+        Ok(vec![])
+    }
+    async fn deliver(&self, _: &Caller, _: Deliver<Bytes, OwnedFd>) -> Result<(), Error> {
+        Ok(())
+    }
+    async fn call(
+        &self,
+        _: &Caller,
+        request: opcp_desktop::IncomingCall,
+    ) -> Result<opcp_desktop::core::Object, Error> {
+        *self.calls.lock().unwrap() += 1;
+        Ok(request.arguments().clone())
+    }
+}
+
+fn serve_tools(d: &Desktop, tools: Tools) -> (Arc<opcp_desktop::Instance>, Arc<Tools>) {
+    serve_tools_as(d, APP, tools)
+}
+
+fn serve_tools_as(
+    d: &Desktop,
+    program: &str,
+    tools: Tools,
+) -> (Arc<opcp_desktop::Instance>, Arc<Tools>) {
+    let inst = Arc::new(d.publish(&id(program)).unwrap());
+    let t = Arc::new(tools);
+    let (i, t2) = (inst.clone(), t.clone());
+    tokio::spawn(async move { i.serve(t2, Limits::default()).await });
+    (inst, t)
+}
+
+fn echo(n: i64) -> opcp_desktop::OutgoingCall {
+    let mut args = opcp_desktop::core::Object::new();
+    args.insert("n".into(), n.into());
+    opcp_desktop::core::Call::new(opcp_desktop::core::Name::new("echo").unwrap(), args).unwrap()
+}
+
+fn code<T: std::fmt::Debug>(r: Result<T, SendError<opcp_desktop::ClientError>>) -> String {
+    match r {
+        Err(SendError::Rejected(e)) => e.code.as_str().to_owned(),
+        other => panic!("not rejected: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn describe_and_call() {
+    let w = World::new("describe-call");
+    let d = w.desktop();
+    let (inst, tools) = serve_tools(&d, Tools::default());
+    let to = Destination::program(id(APP));
+    let (reached, described) = d.describe(&to, false).await.unwrap();
+    assert_eq!(reached.instance, inst.id());
+    match described {
+        opcp_desktop::core::Described::Instance(m) => {
+            assert_eq!(m.id, id(APP));
+            assert!(m.operation("echo").is_some());
+        }
+        other => panic!("{other:?}"),
+    }
+    if sender_without_pidfd() {
+        // The sender cannot be determined to be not confined: asked, and
+        // denied without an answer.
+        assert_eq!(code(d.call(&to, echo(1), false).await), "denied");
+        return;
+    }
+    // Same user and not confined: allowed without asking.
+    let (_, result) = d.call(&to, echo(7), false).await.unwrap();
+    assert_eq!(result.get("n"), Some(&7.into()));
+    assert_eq!(*tools.asked.lock().unwrap(), 0);
+    let mut other = echo(1);
+    other = opcp_desktop::core::Call::new(
+        opcp_desktop::core::Name::new("other").unwrap(),
+        other.arguments().clone(),
+    )
+    .unwrap();
+    assert_eq!(code(d.call(&to, other, false).await), "unsupported");
+}
+
+/// A receiver can only make the defaults stricter, and gives the manifest
+/// of its own program.
+#[tokio::test]
+async fn receivers_only_harden() {
+    let w = World::new("harden");
+    let d = w.desktop();
+    let (_inst, tools) = serve_tools(
+        &d,
+        Tools {
+            deny: true,
+            id: Some("org.example.Other"),
+            answer: true,
+            ..Default::default()
+        },
+    );
+    let to = Destination::program(id(APP));
+    assert_eq!(code(d.call(&to, echo(1), false).await), "denied");
+    assert_eq!(code(d.describe(&to, false).await), "failed");
+    assert!(d.targets(&to, false).await.is_ok());
+    assert_eq!(*tools.calls.lock().unwrap(), 0);
+    assert_eq!(*tools.asked.lock().unwrap(), 0);
+}
+
+/// To a sender in Flatpak, `describe`, `targets` and `deliver` are allowed
+/// and program operations ask the user, once for each sender and
+/// operation, or are denied when the receiver cannot ask.
+#[tokio::test]
+async fn confined_senders_are_asked() {
+    if sender_without_pidfd() {
+        eprintln!("skipped: no SO_PEERPIDFD");
+        return;
+    }
+    let w = World::new("confined");
+    let sender = w.desktop();
+    // The receiver reads a fake /proc in which the sender (this process) is
+    // in Flatpak.
+    let proc = w.root.join("proc");
+    let root = proc.join(std::process::id().to_string()).join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join(".flatpak-info"),
+        "[Application]\nname=org.example.Sandboxed\n",
+    )
+    .unwrap();
+    let mut env = w.env.clone();
+    env.proc = proc;
+    let receiver = Desktop::new(env);
+    let (_inst, tools) = serve_tools(
+        &receiver,
+        Tools {
+            answer: true,
+            ..Default::default()
+        },
+    );
+    let to = Destination::program(id(APP));
+    assert!(sender.describe(&to, false).await.is_ok());
+    assert!(sender.targets(&to, false).await.is_ok());
+    delivered(sender.deliver(&to, text("x"), false).await);
+    assert_eq!(*tools.asked.lock().unwrap(), 0);
+    for n in 0..3 {
+        let (_, r) = sender.call(&to, echo(n), false).await.unwrap();
+        assert_eq!(r.get("n"), Some(&n.into()));
+    }
+    assert_eq!(*tools.asked.lock().unwrap(), 1, "the answer is kept");
+    assert_eq!(*tools.calls.lock().unwrap(), 3);
+
+    // A receiver that cannot ask denies.
+    const MUTE: &str = "org.example.Mute";
+    let (_mute, tools) = serve_tools_as(
+        &receiver,
+        MUTE,
+        Tools {
+            id: Some(MUTE),
+            ..Default::default()
+        },
+    );
+    let to = Destination::program(id(MUTE));
+    assert_eq!(code(sender.call(&to, echo(1), false).await), "denied");
+    assert_eq!(code(sender.call(&to, echo(1), false).await), "denied");
+    assert_eq!(*tools.asked.lock().unwrap(), 1);
+    assert_eq!(*tools.calls.lock().unwrap(), 0);
+}
+
+/// An instance that does not implement `describe`: the manifest of the
+/// program applies. `call` does not launch a program without a manifest.
+#[tokio::test]
+async fn describe_falls_back_and_call_does_not_launch_without_manifest() {
+    let w = World::new("describe-fallback");
+    let d = w.desktop();
+    let (_inst, _rec) = publish(&d, APP);
+    let to = Destination::program(id(APP));
+    let (_, described) = d.describe(&to, false).await.unwrap();
+    assert_eq!(described, opcp_desktop::core::Described::Program(None));
+    w.manifest(
+        APP,
+        r#"{"id":"org.example.App","operations":[{"name":"open"},{"name":"open"},{"name":"zoom"}]}"#,
+    );
+    let (_, described) = d.describe(&to, false).await.unwrap();
+    match described {
+        opcp_desktop::core::Described::Program(Some(m)) => {
+            let names: Vec<&str> = m.operations.iter().map(|o| o.name.as_str()).collect();
+            assert_eq!(names, ["zoom"]);
+        }
+        other => panic!("{other:?}"),
+    }
+
+    let script = w.script("viewer");
+    w.entry(
+        "org.example.Viewer",
+        &format!("Exec={} %F\nMimeType=text/plain;\n", script.display()),
+    );
+    let viewer = Destination::program(id("org.example.Viewer"));
+    assert!(unreachable(d.call(&viewer, echo(1), true).await));
+    assert!(unreachable(d.describe(&viewer, true).await));
 }

@@ -2,7 +2,7 @@
 
 use std::io;
 
-use opcp_core::{Manifest, MediaRange, ProgramId};
+use opcp_core::{Manifest, ProgramId};
 use serde_json::Value;
 
 use super::env::Env;
@@ -45,24 +45,16 @@ pub fn ids(env: &Env) -> std::collections::BTreeSet<String> {
 /// Parses a manifest: a JSON object in UTF-8 that follows I-JSON, so that
 /// repeated member names make it malformed. Unknown fields are ignored. A
 /// known field of the wrong type or an `id` without the syntax of this
-/// profile makes it invalid.
+/// profile makes it invalid; invalid and repeated operations are ignored.
 pub fn parse(bytes: &[u8]) -> Option<Manifest> {
     let v: Value = opcp_http_unix::wire::ijson(bytes).ok()?;
-    let o = v.as_object()?;
-    let id = super::program::parse(o.get("id")?.as_str()?)?;
-    let name = match o.get("name") {
-        None => None,
-        Some(n) => Some(n.as_str()?.to_owned()),
-    };
-    let accepts = match o.get("accepts") {
-        None => Vec::new(),
-        Some(a) => a
-            .as_array()?
-            .iter()
-            .map(|r| MediaRange::parse(r.as_str()?).ok())
-            .collect::<Option<_>>()?,
-    };
-    Some(Manifest { id, name, accepts })
+    Manifest::from_json(&v).ok().filter(follows_profile)
+}
+
+/// Whether a manifest meets what this profile requires of it: an `id` with
+/// the syntax of a program identifier.
+pub fn follows_profile(m: &Manifest) -> bool {
+    super::program::is_valid(m.id.as_str())
 }
 
 #[cfg(test)]
@@ -103,6 +95,10 @@ mod tests {
         assert_eq!(m.accepts.len(), 2);
         let m = parse(br#"{"id":"x"}"#).unwrap();
         assert!(m.accepts.is_empty());
+        assert!(m.operations.is_empty());
+        let m = parse(br#"{"id":"x","operations":[{"name":"open","read_only":true},{"name":"_x"},{"name":"b","input_schema":{"type":"array"}},{"name":"c"},{"name":"c"}]}"#).unwrap();
+        let names: Vec<&str> = m.operations.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(names, ["open"]);
         for bad in [
             r#"{}"#,
             r#"[]"#,
@@ -122,6 +118,8 @@ mod tests {
             r#"{"id":"x","future":{"a":1,"a":1}}"#,
             r#"{"id":"x","name":"\udc00"}"#,
             r#"{"id":"x","name":"﷐"}"#,
+            r#"{"id":"x","operations":[{"name":"a"}],"operations":[]}"#,
+            r#"{"id":"x","operations":"a"}"#,
         ] {
             assert!(parse(bad.as_bytes()).is_none(), "{bad}");
         }

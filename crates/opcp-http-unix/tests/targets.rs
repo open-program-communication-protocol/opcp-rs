@@ -9,10 +9,9 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use common::*;
 use opcp_core::{
-    Admission, Deliver, Error, ErrorCode, MediaRange, Receiver, SendError, TARGETS, Target,
-    TargetId,
+    Admission, Deliver, Error, ErrorCode, MediaRange, Op, Receiver, SendError, Target, TargetId,
 };
-use opcp_http_unix::{Channel, Endpoint, Limits, serve};
+use opcp_http_unix::{Channel, ClientError, Endpoint, Limits, serve};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 
@@ -40,8 +39,8 @@ impl Panels {
 }
 
 impl Receiver<u32, Bytes, OwnedFd> for Panels {
-    fn implements(&self, operation: &str) -> bool {
-        operation == opcp_core::DELIVER || operation == TARGETS
+    fn implements(&self, _: &u32, op: &Op<'_>) -> bool {
+        matches!(op, Op::Deliver | Op::Targets)
     }
     fn admit(&self, _: &u32, _: &Admission<'_>) -> Result<(), Error> {
         if self.deny {
@@ -76,6 +75,9 @@ fn start_panels(name: &str, panels: Panels) -> (std::path::PathBuf, Arc<Panels>)
     (path, p)
 }
 
+/// `GET /targets`, without content.
+const GET_TARGETS: &str = "GET /targets HTTP/1.1\r\nHost: localhost\r\nOPCP-Version: 0\r\n\r\n";
+
 fn request(line: &str, content_type: &str, body: &str) -> String {
     format!(
         "{line} HTTP/1.1\r\nHost: localhost\r\nOPCP-Version: 0\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n{body}",
@@ -107,7 +109,7 @@ async fn targets_are_listed() {
             ..Default::default()
         },
     );
-    let (status, body) = raw(&path, &request("POST /targets", "application/json", "{}")).await;
+    let (status, body) = raw(&path, GET_TARGETS).await;
     assert_eq!(status, "200");
     assert_eq!(
         body,
@@ -124,19 +126,27 @@ async fn targets_are_listed() {
     assert_eq!(got[1].accepts, vec![MediaRange::parse("text/*").unwrap()]);
 }
 
+/// A `GET` request has no content: a `Content-Length` other than `0` or a
+/// `Transfer-Encoding` is `invalid`.
 #[tokio::test]
-async fn targets_has_no_arguments() {
+async fn targets_has_no_content() {
     let (path, _) = start_panels("targets-args", Panels::default());
-    for (ct, body, status) in [
-        ("application/json", r#"{"future":1}"#, "200"),
-        ("application/json", "[]", "400"),
-        ("application/json", "{", "400"),
-        ("application/json", r#"{"x":1,"x":1}"#, "400"),
-        ("multipart/form-data; boundary=b", "--b--\r\n", "400"),
-        ("text/plain", "{}", "400"),
+    let head = "GET /targets HTTP/1.1\r\nHost: localhost\r\nOPCP-Version: 0\r\n";
+    for (extra, status) in [
+        ("\r\n", "200"),
+        ("Content-Length: 0\r\n\r\n", "200"),
+        (
+            "Content-Type: text/plain\r\nContent-Length: 0\r\n\r\n",
+            "200",
+        ),
+        (
+            "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+            "400",
+        ),
+        ("Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "400"),
     ] {
-        let (got, out) = raw(&path, &request("POST /targets", ct, body)).await;
-        assert_eq!(got, status, "{ct} {body}: {out}");
+        let (got, out) = raw(&path, &format!("{head}{extra}")).await;
+        assert_eq!(got, status, "{extra:?}: {out}");
     }
 }
 
@@ -150,7 +160,7 @@ async fn targets_unsupported_before_permission() {
             ..Default::default()
         },
     );
-    let (status, body) = raw(&path, &request("POST /targets", "application/json", "{}")).await;
+    let (status, body) = raw(&path, GET_TARGETS).await;
     assert_eq!(
         (status.as_str(), code_of(&body).as_str()),
         ("501", "unsupported")
@@ -169,7 +179,7 @@ async fn targets_unsupported_before_permission() {
             ..Default::default()
         },
     );
-    let (status, body) = raw(&path, &request("POST /targets", "application/json", "{}")).await;
+    let (status, body) = raw(&path, GET_TARGETS).await;
     assert_eq!(
         (status.as_str(), code_of(&body).as_str()),
         ("403", "denied")
@@ -205,7 +215,7 @@ async fn deliver_to_a_target() {
         "{r:?}"
     );
     let body = r#"{"content":[{"media_type":"text/plain","text":"x"}],"target":"zz"}"#;
-    let (status, out) = raw(&path, &request("POST /deliver", "application/json", body)).await;
+    let (status, out) = raw(&path, &request("POST /", "application/json", body)).await;
     assert_eq!(
         (status.as_str(), code_of(&out).as_str()),
         ("404", "not_found")
@@ -240,7 +250,7 @@ async fn order_of_deliver_arguments() {
             "not_accepted",
         ),
     ] {
-        let (_, out) = raw(&path, &request("POST /deliver", "application/json", body)).await;
+        let (_, out) = raw(&path, &request("POST /", "application/json", body)).await;
         assert_eq!(code_of(&out), expected, "{body}");
     }
 }
@@ -288,13 +298,17 @@ async fn sender_checks_the_result() {
         match expected {
             Some(n) => assert_eq!(r.unwrap().len(), n, "{body}"),
             None => assert!(
-                matches!(&r, Err(SendError::Rejected(e)) if e.code == ErrorCode::Failed),
+                matches!(
+                    &r,
+                    Err(SendError::Interrupted(ClientError::MalformedResult(_)))
+                ),
                 "{body}: {r:?}"
             ),
         }
     }
 
-    // A `deliver` result that is not a JSON object is `failed`.
+    // A `deliver` result that is not a JSON object leaves the outcome
+    // unknown.
     for (i, body) in ["", "[]", "{", r#"{"a":1,"a":2}"#].into_iter().enumerate() {
         let response: &'static str = Box::leak(ok(body).into_boxed_str());
         let path = answering(&format!("deliver-result-{i}"), response).await;
@@ -304,7 +318,10 @@ async fn sender_checks_the_result() {
             .deliver(Deliver::new(vec![text("x")]).unwrap())
             .await;
         assert!(
-            matches!(&r, Err(SendError::Rejected(e)) if e.code == ErrorCode::Failed),
+            matches!(
+                &r,
+                Err(SendError::Interrupted(ClientError::MalformedResult(_)))
+            ),
             "{body:?}: {r:?}"
         );
     }

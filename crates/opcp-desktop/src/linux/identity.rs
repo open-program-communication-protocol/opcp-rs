@@ -43,6 +43,8 @@ pub enum Confinement {
 #[derive(Debug)]
 pub struct Peer {
     pub uid: u32,
+    /// Whether `uid` is the effective user of this process.
+    pub same_user: bool,
     pub gid: u32,
     /// `None` when the process is in another PID namespace.
     pub pid: Option<i32>,
@@ -55,6 +57,27 @@ pub struct Peer {
     pub exe: Option<PathBuf>,
     /// A pidfd for the process, when the kernel provides `SO_PEERPIDFD`.
     pub pidfd: Option<OwnedFd>,
+}
+
+impl Peer {
+    /// Whether the peer is of the same user and the profile determines that
+    /// it is not confined: its process could be read and it is not in
+    /// Flatpak.
+    pub fn same_user_unconfined(&self) -> bool {
+        self.same_user && self.confinement == Confinement::None
+    }
+
+    /// The key under which the answers of the user about this sender are
+    /// kept: its program when it is known, and otherwise the path of its
+    /// executable. `None` when neither is known: such a sender is asked
+    /// every time.
+    pub fn answer_key(&self) -> Option<String> {
+        match (&self.program, &self.exe) {
+            (Program::Known(id), _) => Some(format!("program {}", id.as_str())),
+            (Program::Unknown, Some(exe)) => Some(format!("exe {}", exe.display())),
+            (Program::Unknown, None) => None,
+        }
+    }
 }
 
 /// The endpoint of an instance through which a channel arrived.
@@ -77,10 +100,9 @@ pub struct Caller {
 /// Reads the identity of the peer of `socket`. Fails only when the user
 /// cannot be obtained.
 pub fn identify(proc: &Path, socket: BorrowedFd<'_>) -> io::Result<Peer> {
-    let cred = rustix::net::sockopt::socket_peercred(socket)?;
+    let cred = peer_cred(socket)?;
     let pidfd = peer_pidfd(socket).unwrap_or(None);
-    let pid = cred.pid.as_raw_nonzero().get();
-    let pid = (pid != 0).then_some(pid);
+    let pid = (cred.pid != 0).then_some(cred.pid);
     let (confinement, exe) = match (pid, &pidfd) {
         (Some(pid), Some(fd)) => read_process(proc, pid, fd),
         _ => (Confinement::Unknown, None),
@@ -90,8 +112,9 @@ pub fn identify(proc: &Path, socket: BorrowedFd<'_>) -> io::Result<Peer> {
         _ => Program::Unknown,
     };
     Ok(Peer {
-        uid: cred.uid.as_raw(),
-        gid: cred.gid.as_raw(),
+        uid: cred.uid,
+        same_user: cred.uid == rustix::process::geteuid().as_raw(),
+        gid: cred.gid,
         pid,
         program,
         confinement,
@@ -157,6 +180,34 @@ impl PeerIdentity for LinuxIdentity {
 }
 
 /// `SO_PEERPIDFD`, or `None` when the kernel does not have it.
+/// `SO_PEERCRED`, read as `struct ucred` so that a process ID of 0 (a peer
+/// in another PID namespace) is a value and not an error.
+fn peer_cred(socket: BorrowedFd<'_>) -> io::Result<libc::ucred> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `cred` and `len` are valid for writes of the sizes given.
+    let r = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast(),
+            &mut len,
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len as usize != std::mem::size_of::<libc::ucred>() {
+        return Err(io::Error::other("SO_PEERCRED: unexpected size"));
+    }
+    Ok(cred)
+}
+
 fn peer_pidfd(socket: BorrowedFd<'_>) -> io::Result<Option<OwnedFd>> {
     let mut fd: libc::c_int = -1;
     let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
@@ -225,9 +276,12 @@ pub(crate) mod tests {
         let peer = identify(Path::new("/proc"), a.as_fd()).unwrap();
         assert_eq!(peer.pid, Some(std::process::id() as i32));
         assert_eq!(peer.uid, rustix::process::getuid().as_raw());
+        assert!(peer.same_user);
         assert_eq!(peer.program, Program::Unknown);
         if peer.pidfd.is_some() {
             assert_eq!(peer.confinement, Confinement::None);
+            assert!(peer.same_user_unconfined());
+            assert!(peer.answer_key().unwrap().starts_with("exe /"));
             assert_eq!(
                 peer.exe.as_deref(),
                 Some(std::env::current_exe().unwrap().as_path())
@@ -235,6 +289,8 @@ pub(crate) mod tests {
         } else {
             assert_eq!(peer.confinement, Confinement::Unknown);
             assert_eq!(peer.exe, None);
+            assert!(!peer.same_user_unconfined());
+            assert_eq!(peer.answer_key(), None);
         }
     }
 
@@ -249,6 +305,11 @@ pub(crate) mod tests {
         let peer = identify(&proc, a.as_fd()).unwrap();
         let id = ProgramId::new("org.example.Sandboxed").unwrap();
         assert_eq!(peer.program, Program::Known(id.clone()));
+        assert!(!peer.same_user_unconfined());
+        assert_eq!(
+            peer.answer_key().as_deref(),
+            Some("program org.example.Sandboxed")
+        );
         let other = ProgramId::new("org.example.Other").unwrap();
         assert_eq!(receiver_program(&peer, &other), Program::Known(id));
 

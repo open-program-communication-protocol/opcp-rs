@@ -83,7 +83,7 @@ async fn raw_with_fds(path: &std::path::Path, request: &str, fds: &[OwnedFd]) ->
 
 fn json_request(body: &str) -> String {
     format!(
-        "POST /deliver HTTP/1.1\r\nHost: localhost\r\nOPCP-Version: 0\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        "POST / HTTP/1.1\r\nHost: localhost\r\nOPCP-Version: 0\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     )
 }
@@ -91,8 +91,13 @@ fn json_request(body: &str) -> String {
 #[tokio::test]
 async fn same_handle_twice_is_invalid() {
     let (path, rec) = start("same-handle", Recorder::default());
-    let body = r#"{"content":[{"media_type":"text/plain","handle":0},{"media_type":"text/plain","handle":0}]}"#;
-    let out = raw_with_fds(&path, &json_request(body), &[pipe_with(b"once")]).await;
+    let args = r#"{"content":[{"media_type":"text/plain","handle":0},{"media_type":"text/plain","handle":0}]}"#;
+    let body = format!(
+        "{}{}--B--\r\n",
+        part("arguments", args),
+        part("content", r#"["/content/0","/content/1"]"#)
+    );
+    let out = raw_with_fds(&path, &multipart_request(&body), &[pipe_with(b"once")]).await;
     assert!(
         out.starts_with("HTTP/1.1 400") && out.contains(r#""code":"invalid""#),
         "{out}"
@@ -109,7 +114,12 @@ async fn unnamed_descriptors_are_closed() {
     let (r, w) = rustix::pipe::pipe().unwrap();
     let fds = [pipe_with(b"a"), r];
     let one = r#"{"content":[{"media_type":"text/plain","handle":0}]}"#;
-    let out = raw_with_fds(&path, &json_request(one), &fds).await;
+    let body = format!(
+        "{}{}--B--\r\n",
+        part("arguments", one),
+        part("content", r#"["/content/0"]"#)
+    );
+    let out = raw_with_fds(&path, &multipart_request(&body), &fds).await;
     assert!(out.starts_with("HTTP/1.1 200"), "{out}");
     drop(fds);
     assert_eq!(
@@ -125,7 +135,7 @@ async fn unnamed_descriptors_are_closed() {
 
 fn multipart_request(body: &str) -> String {
     format!(
-        "POST /deliver HTTP/1.1\r\nHost: localhost\r\nOPCP-Version: 0\r\nContent-Type: multipart/form-data; boundary=B\r\nContent-Length: {}\r\n\r\n{body}",
+        "POST / HTTP/1.1\r\nHost: localhost\r\nOPCP-Version: 0\r\nContent-Type: multipart/form-data; boundary=B\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     )
 }
@@ -133,12 +143,52 @@ fn multipart_request(body: &str) -> String {
 fn part(name: &str, body: &str) -> String {
     format!(
         "--B\r\nContent-Disposition: form-data; name=\"{name}\"\r\nContent-Type: {}\r\n\r\n{body}\r\n",
-        if name == "arguments" {
+        if name == "arguments" || name == "content" {
             "application/json"
         } else {
             "application/octet-stream"
         }
     )
+}
+
+/// The media type of each part is compared like that of the body:
+/// case-insensitively and without its parameters. A part without
+/// `Content-Type` is `invalid`.
+#[tokio::test]
+async fn part_types_are_compared_like_the_body() {
+    let (path, rec) = start("part-types", Recorder::default());
+    let args = r#"{"content":[{"media_type":"text/plain","data":0}]}"#;
+    let typed = |name: &str, ty: &str, body: &str| {
+        format!("--B\r\nContent-Disposition: form-data; name=\"{name}\"\r\n{ty}\r\n{body}\r\n")
+    };
+    let body = format!(
+        "{}{}{}--B--\r\n",
+        typed(
+            "arguments",
+            "Content-Type: Application/JSON; charset=utf-8\r\n",
+            args
+        ),
+        typed(
+            "content",
+            "content-type: application/json ; x=y\r\n",
+            r#"["/content/0"]"#
+        ),
+        typed("0", "Content-Type: APPLICATION/Octet-Stream; a=b\r\n", "hi")
+    );
+    let out = raw_request(&path, multipart_request(&body).as_bytes()).await;
+    assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+    let untyped = format!(
+        "{}{}{}--B--\r\n",
+        part("arguments", args),
+        part("content", r#"["/content/0"]"#),
+        typed("0", "", "hi")
+    );
+    let out = raw_request(&path, multipart_request(&untyped).as_bytes()).await;
+    assert!(out.starts_with("HTTP/1.1 400"), "{out}");
+    assert_eq!(
+        *rec.got.lock().unwrap(),
+        vec![vec![Got::Data("text/plain".into(), b"hi".to_vec())]]
+    );
 }
 
 /// Parts that no item names are discarded, and the request is taken.
@@ -147,8 +197,9 @@ async fn unnamed_parts_are_discarded() {
     let (path, rec) = start("unnamed-part", Recorder::default());
     let args = r#"{"content":[{"media_type":"text/plain","data":3}]}"#;
     let body = format!(
-        "{}{}{}{}--B--\r\n",
+        "{}{}{}{}{}--B--\r\n",
         part("arguments", args),
+        part("content", r#"["/content/0"]"#),
         part("0", "zero"),
         part("3", "three"),
         part("7", "seven")
@@ -162,11 +213,36 @@ async fn unnamed_parts_are_discarded() {
 }
 
 /// Part names are integers in decimal without leading zeros, in increasing
-/// order, each once; every `data` names a part.
+/// order, each once; every `data` names a part, and no two marked items
+/// the same. `arguments` and `content` come first, once each.
 #[tokio::test]
 async fn part_names_are_strict() {
     let (path, rec) = start("part-names", Recorder::default());
     let args = r#"{"content":[{"media_type":"text/plain","data":1}]}"#;
+    let marks = r#"["/content/0"]"#;
+    for (first, second) in [
+        (("content", marks), ("arguments", args)),
+        (("arguments", args), ("0", "x")),
+        (("arguments", args), ("content", "[]")),
+        (("arguments", args), ("content", r#"[0]"#)),
+        (("arguments", args), ("content", r#"["/content"]"#)),
+        (
+            ("arguments", args),
+            ("content", r#"["/content/0","/content/0"]"#),
+        ),
+    ] {
+        let body = format!(
+            "{}{}{}--B--\r\n",
+            part(first.0, first.1),
+            part(second.0, second.1),
+            part("1", "x")
+        );
+        let out = raw_request(&path, multipart_request(&body).as_bytes()).await;
+        assert!(
+            out.starts_with("HTTP/1.1 400") && out.contains(r#""code":"invalid""#),
+            "{first:?} {second:?}: {out}"
+        );
+    }
     for parts in [
         vec![("01", "x")],
         vec![("+1", "x")],
@@ -178,9 +254,10 @@ async fn part_names_are_strict() {
         vec![("arguments", "{}"), ("1", "x")],
         vec![("1", "x"), ("arguments", "{}")],
         vec![("1", "x"), ("data", "y")],
+        vec![("1", "x"), ("content", marks)],
         vec![],
     ] {
-        let mut body = part("arguments", args);
+        let mut body = part("arguments", args) + &part("content", marks);
         for (n, b) in &parts {
             body += &part(n, b);
         }
@@ -192,24 +269,46 @@ async fn part_names_are_strict() {
         );
     }
     let wrong_type = format!(
-        "{}--B\r\nContent-Disposition: form-data; name=\"1\"\r\nContent-Type: text/plain\r\n\r\nx\r\n--B--\r\n",
-        part("arguments", args)
+        "{}{}--B\r\nContent-Disposition: form-data; name=\"1\"\r\nContent-Type: text/plain\r\n\r\nx\r\n--B--\r\n",
+        part("arguments", args),
+        part("content", marks)
     );
     let out = raw_request(&path, multipart_request(&wrong_type).as_bytes()).await;
     assert!(out.starts_with("HTTP/1.1 400"), "{out}");
-    assert!(rec.got.lock().unwrap().is_empty());
-}
-
-/// In a JSON body, a content item must not have `data`.
-#[tokio::test]
-async fn data_in_json_body_is_invalid() {
-    let (path, rec) = start("data-json", Recorder::default());
-    let body = r#"{"content":[{"media_type":"text/plain","data":0}]}"#;
-    let out = raw_request(&path, json_request(body).as_bytes()).await;
+    // Two marked items with the same `data`.
+    let shared = format!(
+        "{}{}{}--B--\r\n",
+        part(
+            "arguments",
+            r#"{"content":[{"media_type":"text/plain","data":1},{"media_type":"text/plain","data":1}]}"#
+        ),
+        part("content", r#"["/content/0","/content/1"]"#),
+        part("1", "x")
+    );
+    let out = raw_request(&path, multipart_request(&shared).as_bytes()).await;
     assert!(
         out.starts_with("HTTP/1.1 400") && out.contains(r#""code":"invalid""#),
         "{out}"
     );
+    assert!(rec.got.lock().unwrap().is_empty());
+}
+
+/// In a JSON body nothing is marked, and an item of `deliver` with `data`
+/// or `handle` is `invalid`.
+#[tokio::test]
+async fn data_in_json_body_is_invalid() {
+    let (path, rec) = start("data-json", Recorder::default());
+    for body in [
+        r#"{"content":[{"media_type":"text/plain","data":0}]}"#,
+        r#"{"content":[{"media_type":"text/plain","handle":0}]}"#,
+        r#"{"content":[{"media_type":"text/plain","location":"file:///a","data":null}]}"#,
+    ] {
+        let out = raw_with_fds(&path, &json_request(body), &[pipe_with(b"x")]).await;
+        assert!(
+            out.starts_with("HTTP/1.1 400") && out.contains(r#""code":"invalid""#),
+            "{body}: {out}"
+        );
+    }
     assert!(rec.got.lock().unwrap().is_empty());
 }
 
@@ -431,6 +530,9 @@ async fn client_waits_for_100_continue() {
     let body = server.await.unwrap();
     assert!(body.contains("name=\"arguments\""));
     assert!(body.contains("{\"content\":[{\"media_type\":\"text/csv\",\"data\":0}]}"));
+    assert!(body.contains(
+        "name=\"content\"\r\nContent-Type: application/json\r\n\r\n[\"/content/0\"]\r\n"
+    ));
     assert!(
         body.contains("name=\"0\"\r\nContent-Type: application/octet-stream\r\n\r\na,b\n1,2\n\r\n")
     );
@@ -509,11 +611,11 @@ async fn server_sends_100_only_when_reading() {
     let mut s = UnixStream::connect(&path).await.unwrap();
     let args = br#"{"content":[{"media_type":"text/plain","data":0}]}"#;
     let body = format!(
-        "--B\r\nContent-Disposition: form-data; name=\"arguments\"\r\nContent-Type: application/json\r\n\r\n{}\r\n--B\r\nContent-Disposition: form-data; name=\"0\"\r\nContent-Type: application/octet-stream\r\n\r\nhi\r\n--B--\r\n",
+        "--B\r\nContent-Disposition: form-data; name=\"arguments\"\r\nContent-Type: application/json\r\n\r\n{}\r\n--B\r\nContent-Disposition: form-data; name=\"content\"\r\nContent-Type: application/json\r\n\r\n[\"/content/0\"]\r\n--B\r\nContent-Disposition: form-data; name=\"0\"\r\nContent-Type: application/octet-stream\r\n\r\nhi\r\n--B--\r\n",
         std::str::from_utf8(args).unwrap()
     );
     let head = format!(
-        "POST /deliver HTTP/1.1\r\nHost: localhost\r\nOPCP-Version: 0\r\nContent-Type: multipart/form-data; boundary=B\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n",
+        "POST / HTTP/1.1\r\nHost: localhost\r\nOPCP-Version: 0\r\nContent-Type: multipart/form-data; boundary=B\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n",
         body.len()
     );
     s.write_all(head.as_bytes()).await.unwrap();
@@ -536,7 +638,7 @@ async fn server_rejects_without_100() {
         },
     );
     let mut s = UnixStream::connect(&path).await.unwrap();
-    s.write_all(b"POST /deliver HTTP/1.1\r\nHost: localhost\r\nOPCP-Version: 0\r\nContent-Type: multipart/form-data; boundary=B\r\nExpect: 100-continue\r\nContent-Length: 1000\r\n\r\n").await.unwrap();
+    s.write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nOPCP-Version: 0\r\nContent-Type: multipart/form-data; boundary=B\r\nExpect: 100-continue\r\nContent-Length: 1000\r\n\r\n").await.unwrap();
     let mut out = String::new();
     s.read_to_string(&mut out).await.unwrap();
     assert!(out.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{out}");
@@ -557,11 +659,8 @@ async fn methods_operations_and_bad_arguments() {
         )
     };
     let ok = r#"{"content":[{"media_type":"text/plain","text":"x"}]}"#;
-    assert!(
-        raw_request(&path, req("GET /deliver", "").as_bytes())
-            .await
-            .starts_with("HTTP/1.1 400")
-    );
+    let r = raw_request(&path, req("GET /deliver", "").as_bytes()).await;
+    assert!(r.starts_with("HTTP/1.1 501"), "{r}");
     let r = raw_request(&path, req("POST /open", ok).as_bytes()).await;
     assert!(
         r.starts_with("HTTP/1.1 501") && r.contains(r#""code":"unsupported""#),
@@ -570,19 +669,19 @@ async fn methods_operations_and_bad_arguments() {
     let r = raw_request(
         &path,
         req(
-            "POST /deliver",
+            "POST /",
             r#"{"content":[{"media_type":"text/plain","handle":0}]}"#,
         )
         .as_bytes(),
     )
     .await;
     assert!(
-        r.starts_with("HTTP/1.1 400") && r.contains("handle 0"),
+        r.starts_with("HTTP/1.1 400") && r.contains("does not mark"),
         "{r}"
     );
-    let r = raw_request(&path, req("POST /deliver", "{").as_bytes()).await;
+    let r = raw_request(&path, req("POST /", "{").as_bytes()).await;
     assert!(r.starts_with("HTTP/1.1 400"), "{r}");
-    let r = raw_request(&path, req("POST /deliver", ok).as_bytes()).await;
+    let r = raw_request(&path, req("POST /", ok).as_bytes()).await;
     assert!(r.starts_with("HTTP/1.1 200") && r.ends_with("{}"), "{r}");
 }
 

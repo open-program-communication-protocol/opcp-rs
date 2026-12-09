@@ -15,17 +15,21 @@ use http_body_util::BodyExt;
 use hyper::body::{Body, Frame, SizeHint};
 use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE, EXPECT, HOST};
 use hyper::{Method, Request, StatusCode};
-use opcp_core::{DELIVER, Deliver, Error, SendError, TARGETS, Target, VERSION};
+use opcp_core::{Call, Deliver, Error, Manifest, Object, SendError, Target, VERSION};
 use tokio::net::UnixStream;
 use tokio::sync::oneshot;
 
 use crate::fd::{FdStream, MAX_HANDLES};
 use crate::syntax::VERSION_HEADER;
-use crate::wire::{WireContent, WireDeliver, WireError, WireTargets, ijson_object};
+use crate::wire::{Outgoing, WireError, WireTargets, call_result, ijson, ijson_object};
 use crate::{multipart, status};
 
 /// Content as the sender passes it: `data` in memory, `handle` as an open file.
 pub type OutgoingDeliver = Deliver<Bytes, OwnedFd>;
+
+/// A program operation as the sender passes it, with its content items as
+/// in [`OutgoingDeliver`].
+pub type OutgoingCall = Call<Bytes, OwnedFd>;
 
 /// Most bytes read from an error or result body.
 const MAX_RESPONSE: usize = 64 * 1024;
@@ -46,6 +50,13 @@ pub enum ClientError {
     NoResponse,
     #[error("the result is larger than this sender reads")]
     ResultTooLarge,
+    #[error("the result does not meet the specification: {0}")]
+    MalformedResult(String),
+}
+
+/// A result that does not meet the specification: the outcome is unknown.
+fn malformed(e: impl std::fmt::Display) -> SendError<ClientError> {
+    SendError::Interrupted(ClientError::MalformedResult(e.to_string()))
 }
 
 /// How long a sender retries `connect()` while the listen queue of the
@@ -86,27 +97,42 @@ impl Channel {
 
     /// Makes `deliver` on this connection.
     pub async fn deliver(self, request: OutgoingDeliver) -> Result<(), SendError<ClientError>> {
-        let (args, data, fds) = split(request);
-        if fds.len() > MAX_HANDLES {
-            return Err(SendError::Unsendable(ClientError::TooManyHandles(
-                fds.len(),
-            )));
-        }
-        let json = serde_json::to_vec(&args).expect("arguments serialize");
-        let body = call(self.stream, fds, DELIVER, json, data).await?;
+        let out = Outgoing::deliver(request);
+        let body = post(self.stream, "/", out, false).await?;
         // The result is empty: a JSON object, whose fields are ignored.
         ijson_object::<serde_json::Map<String, serde_json::Value>>(&body)
             .map(drop)
-            .map_err(|e| SendError::Rejected(Error::failed(format!("malformed result: {e}"))))
+            .map_err(malformed)
     }
 
     /// Makes `targets` on this connection. A result that does not meet the
-    /// specification, such as one with repeated identifiers, is `failed`.
+    /// specification, such as one with repeated identifiers, leaves the
+    /// outcome unknown.
     pub async fn targets(self) -> Result<Vec<Target>, SendError<ClientError>> {
-        let body = call(self.stream, Vec::new(), TARGETS, b"{}".to_vec(), Vec::new()).await?;
+        let body = get(self.stream, "/targets").await?;
         ijson_object::<WireTargets>(&body)
             .and_then(WireTargets::into_core)
-            .map_err(|e| SendError::Rejected(Error::failed(format!("malformed result: {e}"))))
+            .map_err(malformed)
+    }
+
+    /// Makes `describe` on this connection: the manifest of the instance. A
+    /// result that is not a valid manifest leaves the outcome unknown; the
+    /// syntax that the profile gives to `id` is checked by the profile.
+    pub async fn describe(self) -> Result<Manifest, SendError<ClientError>> {
+        let body = get(self.stream, "/").await?;
+        let v = ijson(&body).map_err(malformed)?;
+        Manifest::from_json(&v).map_err(malformed)
+    }
+
+    /// Makes `call` on this connection: the result of the program
+    /// operation, without its top-level fields that start with `_`. A
+    /// result that does not meet the specification leaves the outcome
+    /// unknown. Error codes that the program names are kept
+    /// ([`opcp_core::ErrorCode::Program`]).
+    pub async fn call(self, request: OutgoingCall) -> Result<Object, SendError<ClientError>> {
+        let (name, out) = Outgoing::call(request);
+        let body = post(self.stream, &format!("/{name}"), out, true).await?;
+        call_result(&body).map_err(malformed)
     }
 }
 
@@ -134,30 +160,38 @@ pub async fn deliver(
     }
 }
 
-/// Replaces `data` and `handle` by their indices and takes them out.
-fn split(request: OutgoingDeliver) -> (WireDeliver, Vec<Bytes>, Vec<OwnedFd>) {
-    let (mut data, mut fds) = (Vec::new(), Vec::new());
-    let target = request.target().map(|t| t.as_str().to_owned());
-    let content = request
-        .into_content()
-        .into_iter()
-        .map(|c| {
-            let indexed = c
-                .try_map::<_, _, std::convert::Infallible>(
-                    |d| {
-                        data.push(d);
-                        Ok(data.len() as u64 - 1)
-                    },
-                    |h| {
-                        fds.push(h);
-                        Ok(fds.len() as u64 - 1)
-                    },
-                )
-                .unwrap_or_else(|e| match e {});
-            WireContent::from_core(&indexed)
-        })
-        .collect();
-    (WireDeliver { content, target }, data, fds)
+/// Sends a `POST` request with the arguments of `out`: JSON when it marks
+/// no content item, and `multipart/form-data` otherwise.
+async fn post(
+    stream: UnixStream,
+    path: &str,
+    out: Outgoing<Bytes, OwnedFd>,
+    program: bool,
+) -> Result<Bytes, SendError<ClientError>> {
+    if out.handles.len() > MAX_HANDLES {
+        return Err(SendError::Unsendable(ClientError::TooManyHandles(
+            out.handles.len(),
+        )));
+    }
+    let arguments = serde_json::to_vec(&out.arguments).expect("arguments serialize");
+    let body = if out.pointers.is_empty() {
+        Payload::Json(arguments)
+    } else {
+        let content = serde_json::to_vec(&out.pointers).expect("pointers serialize");
+        Payload::Multipart(multipart::encode(&arguments, &content, &out.data))
+    };
+    call(stream, out.handles, Method::POST, path, body, program).await
+}
+
+/// Sends a `GET` request, which has no content.
+async fn get(stream: UnixStream, path: &str) -> Result<Bytes, SendError<ClientError>> {
+    call(stream, Vec::new(), Method::GET, path, Payload::None, false).await
+}
+
+enum Payload {
+    None,
+    Json(Vec<u8>),
+    Multipart(multipart::Multipart),
 }
 
 /// Sends one operation over a connected stream and reads its outcome: the
@@ -166,9 +200,10 @@ fn split(request: OutgoingDeliver) -> (WireDeliver, Vec<Bytes>, Vec<OwnedFd>) {
 async fn call(
     stream: UnixStream,
     fds: Vec<OwnedFd>,
-    operation: &str,
-    arguments: Vec<u8>,
-    data: Vec<Bytes>,
+    method: Method,
+    path: &str,
+    body: Payload,
+    program: bool,
 ) -> Result<Bytes, SendError<ClientError>> {
     let io = FdStream::sender(stream, fds);
     let (mut sender, conn) = hyper::client::conn::http1::handshake::<_, GatedBody>(io)
@@ -177,36 +212,37 @@ async fn call(
     let conn = tokio::spawn(conn);
 
     let builder = Request::builder()
-        .method(Method::POST)
-        .uri(format!("/{operation}"))
+        .method(method)
+        .uri(path)
         .header(HOST, "localhost")
         .header(VERSION_HEADER, VERSION.to_string());
-    let request = if data.is_empty() {
-        builder
+    let request = match body {
+        Payload::None => builder.body(GatedBody::open(Bytes::new())),
+        Payload::Json(arguments) => builder
             .header(CONTENT_TYPE, "application/json")
             .header(CONTENT_LENGTH, arguments.len())
-            .body(GatedBody::open(arguments.into()))
-    } else {
-        let mp = multipart::encode(&arguments, &data);
-        let (body, gate) = GatedBody::gated(mp.body.clone());
-        let mut req = builder
-            .header(CONTENT_TYPE, mp.content_type())
-            .header(CONTENT_LENGTH, mp.body.len())
-            .header(EXPECT, "100-continue")
-            .body(body)
-            .expect("valid request");
-        // The body is released when `100 Continue` arrives or after
-        // `CONTINUE_WAIT` without an answer, and never if a final response
-        // comes first (hyper's client does not wait, #3833).
-        let gate = Mutex::new(Some(gate));
-        hyper::ext::on_informational(&mut req, move |res| {
-            if res.status() == StatusCode::CONTINUE {
-                if let Some(g) = gate.lock().expect("gate poisoned").take() {
-                    let _ = g.send(());
+            .body(GatedBody::open(arguments.into())),
+        Payload::Multipart(mp) => {
+            let (body, gate) = GatedBody::gated(mp.body.clone());
+            let mut req = builder
+                .header(CONTENT_TYPE, mp.content_type())
+                .header(CONTENT_LENGTH, mp.body.len())
+                .header(EXPECT, "100-continue")
+                .body(body)
+                .expect("valid request");
+            // The body is released when `100 Continue` arrives or after
+            // `CONTINUE_WAIT` without an answer, and never if a final response
+            // comes first (hyper's client does not wait, #3833).
+            let gate = Mutex::new(Some(gate));
+            hyper::ext::on_informational(&mut req, move |res| {
+                if res.status() == StatusCode::CONTINUE {
+                    if let Some(g) = gate.lock().expect("gate poisoned").take() {
+                        let _ = g.send(());
+                    }
                 }
-            }
-        });
-        Ok(req)
+            });
+            Ok(req)
+        }
     }
     .expect("valid request");
 
@@ -237,10 +273,11 @@ async fn call(
     if status == StatusCode::OK {
         return body.ok_or(SendError::Interrupted(ClientError::ResultTooLarge));
     }
-    let error = body
-        .and_then(|b| WireError::parse(&b))
-        .map(Error::from)
-        .unwrap_or_else(|| Error::new(status::code_of(status)));
+    let error = match body.and_then(|b| WireError::parse(&b)) {
+        Some(e) if program => e.into_program_error(),
+        Some(e) => Error::from(e),
+        None => Error::new(status::code_of(status)),
+    };
     Err(SendError::Rejected(error))
 }
 

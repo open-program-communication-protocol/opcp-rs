@@ -21,8 +21,8 @@ const DEFAULT_NAME: &str = "content";
 const MAX_TRIES: u32 = 1000;
 
 /// The download directory: `XDG_DOWNLOAD_DIR` in `user-dirs.dirs` under
-/// `$XDG_CONFIG_HOME`, or under `$HOME/.config`, when it is an absolute path
-/// to an existing directory; otherwise `$HOME`. `None` without `$HOME`.
+/// `$XDG_CONFIG_HOME`, or under `$HOME/.config`, when it is an existing
+/// directory; otherwise `$HOME`. `None` without `$HOME`.
 pub fn download_dir(env: &Env) -> Option<PathBuf> {
     let home = env.home.as_deref()?;
     let config = match &env.config_home {
@@ -36,53 +36,34 @@ pub fn download_dir(env: &Env) -> Option<PathBuf> {
     Some(found.unwrap_or_else(|| home.to_owned()))
 }
 
-/// The value of `key` in a `user-dirs.dirs` file: `KEY="<path>"`, where
-/// `<path>` is an absolute path or `$HOME` optionally followed by `/` and a
-/// relative path. As GLib and `xdg-user-dir` read it, spaces around `=` and
-/// text after the closing quote are allowed, and `\` escapes the next
-/// character (as in `xdg-user-dir`). A value in any other form is ignored;
-/// the last value that is not ignored applies.
+/// The value of `key` in a `user-dirs.dirs` file, from a line that is
+/// exactly `KEY="<path>"`, where `<path>` has no `"` and is an absolute path
+/// or `$HOME` optionally followed by `/` and a relative path. A line in any
+/// other form is ignored, without escapes; the last line that is not
+/// ignored applies.
 fn user_dir(text: &[u8], key: &str, home: &Path) -> Option<PathBuf> {
     let mut found = None;
     for line in text.split(|&b| b == b'\n') {
-        let line = line.trim_ascii();
-        if line.starts_with(b"#") {
-            continue;
-        }
-        let Some(rest) = line.strip_prefix(key.as_bytes()) else {
-            continue;
-        };
-        let Some(rest) = rest.trim_ascii_start().strip_prefix(b"=") else {
+        let Some(value) = line
+            .strip_prefix(key.as_bytes())
+            .and_then(|r| r.strip_prefix(b"=\""))
+            .and_then(|r| r.strip_suffix(b"\""))
+        else {
             continue;
         };
-        let Some(quoted) = rest.trim_ascii().strip_prefix(b"\"") else {
-            continue;
-        };
-        // The value up to the closing quote, unescaped.
-        let mut value = Vec::new();
-        let mut closed = false;
-        let mut it = quoted.iter();
-        while let Some(&b) = it.next() {
-            match b {
-                b'\\' => value.extend(it.next()),
-                b'"' => {
-                    closed = true;
-                    break;
-                }
-                _ => value.push(b),
-            }
-        }
-        if !closed {
+        if value.contains(&b'"') {
             continue;
         }
         found = Some(match value.strip_prefix(b"$HOME") {
             Some([]) => home.to_owned(),
-            Some(r) if r.starts_with(b"/") => {
+            Some(r) if r.starts_with(b"/") && !r.starts_with(b"//") => {
                 let mut p = home.as_os_str().as_bytes().to_vec();
                 p.extend_from_slice(r);
                 PathBuf::from(std::ffi::OsString::from_vec(p))
             }
-            None if value.starts_with(b"/") => PathBuf::from(std::ffi::OsString::from_vec(value)),
+            None if value.starts_with(b"/") => {
+                PathBuf::from(std::ffi::OsString::from_vec(value.to_vec()))
+            }
             _ => continue,
         });
     }
@@ -413,10 +394,8 @@ mod tests {
         );
         assert_eq!(get("XDG_DOWNLOAD_DIR=\"/srv/dl\""), Some("/srv/dl".into()));
         assert_eq!(get("XDG_DOWNLOAD_DIR=\"$HOME\""), Some("/home/u".into()));
-        assert_eq!(
-            get("XDG_DOWNLOAD_DIR=\"$HOME/a \\\"b\\\"\""),
-            Some("/home/u/a \"b\"".into())
-        );
+        assert_eq!(get("XDG_DOWNLOAD_DIR=\"$HOME/\""), Some("/home/u/".into()));
+        assert_eq!(get("XDG_DOWNLOAD_DIR=\"/a b\\c\""), Some("/a b\\c".into()));
         // The last one applies.
         assert_eq!(
             get("XDG_DOWNLOAD_DIR=\"/a\"\nXDG_DOWNLOAD_DIR=\"/b\"\n"),
@@ -441,8 +420,25 @@ mod tests {
                 "{later}"
             );
         }
-        // Spaces around `=` and text after the closing quote, as GLib.
-        assert_eq!(get("XDG_DOWNLOAD_DIR = \"/a\" # x"), Some("/a".into()));
+        // No other form: spaces, text after the quote, escapes, `\r`.
+        for other in [
+            "XDG_DOWNLOAD_DIR = \"/a\"",
+            "XDG_DOWNLOAD_DIR=\"/a\" # x",
+            " XDG_DOWNLOAD_DIR=\"/a\"",
+            "XDG_DOWNLOAD_DIR=\"/a\" ",
+            "XDG_DOWNLOAD_DIR=\"/a\"\r",
+            "XDG_DOWNLOAD_DIR=\"/a \\\"b\\\"\"",
+            "XDG_DOWNLOAD_DIR=\"/a\"b\"",
+            "XDG_DOWNLOAD_DIR=\"$HOME//a\"",
+            "#XDG_DOWNLOAD_DIR=\"/a\"",
+        ] {
+            assert_eq!(get(other), None, "{other:?}");
+            assert_eq!(
+                get(&format!("XDG_DOWNLOAD_DIR=\"/z\"\n{other}\n")),
+                Some("/z".into()),
+                "{other:?}"
+            );
+        }
     }
 
     #[test]

@@ -4,9 +4,6 @@ use crate::content::Content;
 use crate::error::Error;
 use crate::media::{MediaRange, TypeHierarchy};
 
-/// Name of the operation.
-pub const TARGETS: &str = "targets";
-
 /// Why a target, or a list of targets, is invalid.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TargetError {

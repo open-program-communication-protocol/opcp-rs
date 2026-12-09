@@ -33,7 +33,7 @@ async fn truncated_descriptors_are_failed() {
             .join(",")
     );
     let req = format!(
-        "POST /deliver HTTP/1.1\r\nHost: localhost\r\nOPCP-Version: 0\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        "POST / HTTP/1.1\r\nHost: localhost\r\nOPCP-Version: 0\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
 

@@ -36,7 +36,20 @@ impl World {
     }
 
     fn opcp(&self) -> Command {
-        let mut c = Command::new(OPCP);
+        self.opcp_under(&[])
+    }
+
+    /// `opcp` run by `wrapper`, a command and its arguments that take the
+    /// command to run last.
+    fn opcp_under(&self, wrapper: &[&str]) -> Command {
+        let mut c = match wrapper {
+            [] => Command::new(OPCP),
+            [w, rest @ ..] => {
+                let mut c = Command::new(w);
+                c.args(rest).arg(OPCP);
+                c
+            }
+        };
         c.env("XDG_RUNTIME_DIR", self.root.join("rt"))
             .env("XDG_DATA_HOME", self.root.join("data"))
             .env("XDG_DATA_DIRS", self.root.join("sys"))
@@ -47,8 +60,12 @@ impl World {
     }
 
     fn listen(&self, program: &str, args: &[&str]) -> Listener {
+        self.listen_under(&[], program, args)
+    }
+
+    fn listen_under(&self, wrapper: &[&str], program: &str, args: &[&str]) -> Listener {
         let mut child = self
-            .opcp()
+            .opcp_under(wrapper)
             .arg("listen")
             .arg(program)
             .args(args)
@@ -650,4 +667,142 @@ fn programs_offers_duplicates_as_one_and_no_terminal_entries() {
         .unwrap();
     ok(&o);
     assert_eq!(lines(&o), ["google-chrome\tGoogle Chrome\tprogram\tlaunch"]);
+}
+
+fn manifest_file(w: &World, id: &str) -> PathBuf {
+    let path = w.root.join(format!("{id}.manifest.json"));
+    std::fs::write(
+        &path,
+        format!(r#"{{"id": "{id}", "accepts": ["*/*"], "operations": [{{"name": "echo"}}, {{"name": "busy"}}, {{"name": "gone"}}]}}"#),
+    )
+    .unwrap();
+    path
+}
+
+/// `listen --fail` answers a program operation with a code of the program
+/// or of the core, and `call` reports it.
+#[test]
+fn listen_answers_program_errors() {
+    let w = World::new("fail");
+    let m = manifest_file(&w, APP);
+    let _l = w.listen(
+        APP,
+        &[
+            "--manifest",
+            m.to_str().unwrap(),
+            "--reply",
+            r#"echo={"ok":true}"#,
+            "--fail",
+            "busy=org.example.busy:try later",
+            "--fail",
+            "gone=not_found",
+        ],
+    );
+    let call = |op: &str| {
+        w.opcp()
+            .args(["call", "--no-launch", APP, op])
+            .output()
+            .unwrap()
+    };
+    let o = call("echo");
+    ok(&o);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&o.stdout).unwrap(),
+        serde_json::json!({"ok": true})
+    );
+    let o = call("busy");
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        stderr(&o).contains("org.example.busy: try later"),
+        "{}",
+        stderr(&o)
+    );
+    let o = call("gone");
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("not_found"), "{}", stderr(&o));
+    for bad in ["busy=_x", "busy=unsupported_version", "nosuch=failed"] {
+        let o = w
+            .opcp()
+            .args([
+                "listen",
+                APP,
+                "--manifest",
+                m.to_str().unwrap(),
+                "--fail",
+                bad,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(64), "{bad}");
+    }
+}
+
+/// A new user and PID namespace, where the peer outside has PID 0.
+/// `--kill-child`, so that killing `unshare` ends the command too.
+const OTHER_PID_NS: &[&str] = &[
+    "unshare",
+    "-U",
+    "-r",
+    "-p",
+    "-f",
+    "--kill-child",
+    "--mount-proc",
+];
+
+fn can_unshare() -> bool {
+    Command::new(OTHER_PID_NS[0])
+        .args(&OTHER_PID_NS[1..])
+        .arg("true")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Across PID namespaces each side sees the other with PID 0: the user
+/// still comes from the socket and only the process cannot be read. The
+/// receiver allows `describe`, `targets` and `deliver` and denies program
+/// operations; the sender takes the program of the receiver from its
+/// directory.
+#[test]
+fn peers_in_another_pid_namespace() {
+    if !can_unshare() {
+        eprintln!("skipped: cannot unshare a PID namespace");
+        return;
+    }
+    let w = World::new("pidns");
+    let m = manifest_file(&w, APP);
+    let mut l = w.listen_under(
+        OTHER_PID_NS,
+        APP,
+        &["--manifest", m.to_str().unwrap(), "--target", "t1=One"],
+    );
+    let o = w.send(&format!("{APP}/{}", l.instance), &["text:hi"]);
+    ok(&o);
+    assert!(l.next(1)[0].contains("pid ?"));
+    for args in [&["describe", "--no-launch", APP][..], &["targets", APP]] {
+        let o = w.opcp().args(args).output().unwrap();
+        ok(&o);
+    }
+    let o = w
+        .opcp()
+        .args(["call", "--no-launch", APP, "echo"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("denied"), "{}", stderr(&o));
+    drop(l);
+
+    // The sender in the other namespace, the receiver here.
+    let mut l = w.listen(APP, &[]);
+    let o = w
+        .opcp_under(OTHER_PID_NS)
+        .args([
+            "send",
+            "--no-launch",
+            &format!("{APP}/{}", l.instance),
+            "text:hi",
+        ])
+        .output()
+        .unwrap();
+    ok(&o);
+    assert_eq!(l.next(1)[1], "  [0] text/plain text: \"hi\"");
 }

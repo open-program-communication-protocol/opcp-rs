@@ -1,6 +1,6 @@
 [package]
 name = "opcp-cli"
-description = "OPCP command line: listen and send."
+description = "OPCP command line: listen, send, describe and call."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,6 +15,7 @@ path = "src/main.rs"
 opcp-desktop.workspace = true
 bytes.workspace = true
 clap.workspace = true
+serde_json.workspace = true
 rustix.workspace = true
 tokio.workspace = true
 

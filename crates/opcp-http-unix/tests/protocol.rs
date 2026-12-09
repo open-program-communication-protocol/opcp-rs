@@ -36,14 +36,24 @@ fn status_and_body(out: &str) -> (&str, &str) {
     (status, body)
 }
 
+/// A request in another version of HTTP is `invalid`.
+#[tokio::test]
+async fn http_version() {
+    let (path, rec) = start("http-version", Recorder::default());
+    for line in ["POST / HTTP/1.0", "GET /targets HTTP/1.0"] {
+        let req = request("", "OPCP-Version: 0\r\n", OK_BODY).replacen(" HTTP/1.1", line, 1);
+        let out = raw(&path, &req).await;
+        let (status, body) = status_and_body(&out);
+        assert_eq!(status, "400", "{line}: {out}");
+        assert!(body.starts_with(r#"{"code":"invalid""#), "{line}: {out}");
+    }
+    assert!(rec.got.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn version_header() {
     let (path, rec) = start("version", Recorder::default());
-    let ok = raw(
-        &path,
-        &request("POST /deliver", "OPCP-Version: 0\r\n", OK_BODY),
-    )
-    .await;
+    let ok = raw(&path, &request("POST /", "OPCP-Version: 0\r\n", OK_BODY)).await;
     assert_eq!(status_and_body(&ok), ("200", "{}"));
 
     for headers in [
@@ -55,7 +65,7 @@ async fn version_header() {
         "OPCP-Version: \r\n",
         "OPCP-Version: 0\r\nOPCP-Version: 0\r\n",
     ] {
-        let out = raw(&path, &request("POST /deliver", headers, OK_BODY)).await;
+        let out = raw(&path, &request("POST /", headers, OK_BODY)).await;
         let (status, body) = status_and_body(&out);
         assert_eq!(status, "400", "{headers:?}: {out}");
         assert!(
@@ -67,7 +77,7 @@ async fn version_header() {
     for v in ["1", "18446744073709551616000"] {
         let out = raw(
             &path,
-            &request("POST /deliver", &format!("OPCP-Version: {v}\r\n"), OK_BODY),
+            &request("POST /", &format!("OPCP-Version: {v}\r\n"), OK_BODY),
         )
         .await;
         let (status, body) = status_and_body(&out);
@@ -116,7 +126,7 @@ async fn sender_reads_unsupported_version() {
 #[tokio::test]
 async fn one_request_per_connection() {
     let (path, rec) = start("one-request", Recorder::default());
-    let one = request("POST /deliver", "OPCP-Version: 0\r\n", OK_BODY);
+    let one = request("POST /", "OPCP-Version: 0\r\n", OK_BODY);
     let out = raw(&path, &format!("{one}{one}")).await;
     assert_eq!(out.matches("HTTP/1.1 ").count(), 1, "{out}");
     let head = out.split_once("\r\n\r\n").unwrap().0.to_ascii_lowercase();
@@ -167,10 +177,13 @@ async fn order_of_checks() {
         (&denying, "GET /open", v9, OK_BODY, "unsupported_version"),
         // The operation comes before the permission.
         (&denying, "POST /open", v0, OK_BODY, "unsupported"),
-        (&denying, "GET /deliver", v0, OK_BODY, "invalid"),
+        (&denying, "GET /deliver", v0, OK_BODY, "unsupported"),
+        (&denying, "GET /", v0, OK_BODY, "unsupported"),
+        (&denying, "PUT /", v0, OK_BODY, "invalid"),
+        (&denying, "POST /a/b", v0, OK_BODY, "invalid"),
         // The permission comes before the arguments.
-        (&denying, "POST /deliver", v0, "{", "denied"),
-        (&open, "POST /deliver", v0, "{", "invalid"),
+        (&denying, "POST /", v0, "{", "denied"),
+        (&open, "POST /", v0, "{", "invalid"),
     ];
     for (path, line, headers, body, expected) in cases {
         let out = raw(path, &request(line, headers, body)).await;
@@ -193,7 +206,7 @@ async fn connections_served_at_once_are_limited() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     let mut waiting = UnixStream::connect(&path).await.unwrap();
     waiting
-        .write_all(request("POST /deliver", "OPCP-Version: 0\r\n", OK_BODY).as_bytes())
+        .write_all(request("POST /", "OPCP-Version: 0\r\n", OK_BODY).as_bytes())
         .await
         .unwrap();
     let mut b = [0u8; 1];
@@ -223,7 +236,7 @@ async fn handles_per_request_are_limited() {
     let (path, rec) = start_with("max-fds", Recorder::default(), limits);
     let fds = [pipe_with(b"a"), pipe_with(b"b"), pipe_with(b"c")];
     let body = r#"{"content":[{"media_type":"text/plain","handle":0}]}"#;
-    let req = request("POST /deliver", "OPCP-Version: 0\r\n", body);
+    let req = request("POST /", "OPCP-Version: 0\r\n", body);
     let mut s = UnixStream::connect(&path).await.unwrap();
     let borrowed: Vec<_> = fds.iter().map(|f| f.as_fd()).collect();
     let mut space = vec![std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(3))];
@@ -311,7 +324,9 @@ async fn full_queue_is_retried() {
 }
 
 /// The path is compared octet by octet, without decoding; a query, even
-/// empty, is `invalid`; checked with the operation, before the permission.
+/// empty, is `invalid`; `POST` to a path that is neither `/` nor `/` and a
+/// name is `invalid`, `GET` to another path is `unsupported`; checked with
+/// the operation, before the permission.
 #[tokio::test]
 async fn path_and_query() {
     let (open, rec) = start("path-open", Recorder::default());
@@ -324,14 +339,35 @@ async fn path_and_query() {
     );
     let v0 = "OPCP-Version: 0\r\n";
     for (path, line, expected) in [
-        (&open, "POST /deliver?", "invalid"),
-        (&open, "POST /deliver?a=b", "invalid"),
-        (&denying, "POST /deliver?a=b", "invalid"),
-        (&open, "POST /deliv%65r", "unsupported"),
-        (&open, "POST /%64eliver", "unsupported"),
+        (&open, "POST /?", "invalid"),
+        (&open, "POST /?a=b", "invalid"),
+        (&denying, "POST /?a=b", "invalid"),
+        (&open, "GET /targets?", "invalid"),
+        (&open, "POST /deliv%65r", "invalid"),
+        (&open, "POST /%64eliver", "invalid"),
+        (&open, "POST /a%20b", "invalid"),
+        (&open, "POST /deliver/", "invalid"),
+        (&open, "POST //deliver", "invalid"),
+        (&open, "POST /1a", "invalid"),
+        (&denying, "POST /-a", "invalid"),
+        (
+            &open,
+            format!("POST /{}", "a".repeat(256)).as_str(),
+            "invalid",
+        ),
+        (&open, "DELETE /", "invalid"),
+        // A name that the receiver has no program operation for.
+        (&open, "POST /deliver", "unsupported"),
         (&open, "POST /Deliver", "unsupported"),
-        (&open, "POST /deliver/", "unsupported"),
-        (&open, "POST //deliver", "unsupported"),
+        (&denying, "POST /_x", "unsupported"),
+        (
+            &open,
+            format!("POST /{}", "a".repeat(255)).as_str(),
+            "unsupported",
+        ),
+        (&open, "GET /targets/", "unsupported"),
+        (&open, "GET /%74argets", "unsupported"),
+        (&open, "GET //", "unsupported"),
     ] {
         let out = raw(path, &request(line, v0, OK_BODY)).await;
         let (_, got) = status_and_body(&out);
@@ -343,10 +379,10 @@ async fn path_and_query() {
     assert!(rec.got.lock().unwrap().is_empty());
 }
 
-/// Every request has a body, with the media type that its arguments need:
-/// `targets` without a body, without `Content-Type` or with another type is
-/// `invalid`, and so is a `multipart/form-data` body whose content has no
-/// `data`.
+/// A `POST` body has the media type that its arguments need: one without
+/// `Content-Type` or with another type is `invalid`, and so is a
+/// `multipart/form-data` body that marks nothing. Empty content is `{}`,
+/// which `deliver` answers `invalid`.
 #[tokio::test]
 async fn body_and_content_type() {
     let (path, rec) = start("body-type", Recorder::default());
@@ -363,18 +399,18 @@ async fn body_and_content_type() {
             "--b\r\nContent-Disposition: form-data; name=\"arguments\"\r\nContent-Type: application/json\r\n\r\n{args}\r\n--b--\r\n"
         );
         head(
-            "POST /deliver",
+            "POST /",
             "Content-Type: multipart/form-data; boundary=b\r\n",
             &body,
         )
     };
     let cases = [
         (head("POST /targets", ok, "{}"), "unsupported"),
-        (head("POST /deliver", ok, OK_BODY), "200"),
-        (head("POST /deliver", "", OK_BODY), "invalid"),
-        (head("POST /deliver", ok, ""), "invalid"),
+        (head("POST /", ok, OK_BODY), "200"),
+        (head("POST /", "", OK_BODY), "invalid"),
+        (head("POST /", ok, ""), "invalid"),
         (
-            head("POST /deliver", "Content-Type: text/plain\r\n", OK_BODY),
+            head("POST /", "Content-Type: text/plain\r\n", OK_BODY),
             "invalid",
         ),
         (multipart(OK_BODY), "invalid"),

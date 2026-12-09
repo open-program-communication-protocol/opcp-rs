@@ -5,6 +5,7 @@ mod dirs;
 mod entry;
 mod env;
 mod exec;
+mod guard;
 mod identity;
 mod instance;
 mod keyfile;
@@ -23,8 +24,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use opcp_core::{
-    Activation, Content, Deliver, Destination, Manifest, Opened, Outcome, Platform, ProgramId,
-    Reached, SendError, Target, resolve,
+    Activation, Call, Content, Deliver, Described, Destination, Manifest, Object, Opened, Outcome,
+    Platform, ProgramId, Reached, SendError, Target, resolve,
 };
 use opcp_http_unix::{Channel, ClientError};
 
@@ -34,6 +35,7 @@ pub use identity::{Caller, Confinement, Peer, Via};
 pub use instance::{
     Instance, InstanceEntry, PARENT_VAR, UnlistedEndpoint, clear_parent, is_instance_id,
 };
+pub use manifest::parse as parse_manifest;
 pub use mime::SharedMimeInfo;
 pub use offer::{Offer, OfferOptions, ReceiverKind};
 pub use parent::Parent;
@@ -169,9 +171,9 @@ impl Desktop {
 
     /// Delivers `request` to `to`, resolving and, with `activation`,
     /// activating it: launching the program and, when asked, saving content
-    /// to files to launch it through the native registry. When `to` names only a program and `OPCP_PARENT` designates an
-    /// instance of it, that instance is tried first, through that endpoint.
-    /// A target is sent only to an instance that lists it.
+    /// to files to launch it through the native registry. When `to` names
+    /// only a program and `OPCP_PARENT` designates an instance of it, that
+    /// instance is tried first, through that endpoint.
     pub async fn deliver(
         &self,
         to: &Destination,
@@ -182,6 +184,38 @@ impl Desktop {
             return Err(SendError::Unreachable);
         }
         resolve::deliver(self, to, request, activation).await
+    }
+
+    /// Describes the instance that `to` resolves to, with the instance and
+    /// endpoint reached, resolving as [`Desktop::targets`] does. When the
+    /// instance does not implement `describe`, the manifest of the program
+    /// applies or, without one, its entry in the native registry
+    /// ([`Desktop::entry`]).
+    pub async fn describe(
+        &self,
+        to: &Destination,
+        launch: bool,
+    ) -> Result<(Reached, Described), SendError<ClientError>> {
+        if !program::is_valid(to.program.as_str()) {
+            return Err(SendError::Unreachable);
+        }
+        resolve::describe(self, to, launch).await
+    }
+
+    /// Performs a program operation on the instance that `to` resolves to,
+    /// resolving as [`Desktop::targets`] does: a program without a manifest
+    /// is not launched. Error codes that the program names come as
+    /// [`opcp_core::ErrorCode::Program`].
+    pub async fn call(
+        &self,
+        to: &Destination,
+        request: Call<Bytes, OwnedFd>,
+        launch: bool,
+    ) -> Result<(Reached, Object), SendError<ClientError>> {
+        if !program::is_valid(to.program.as_str()) {
+            return Err(SendError::Unreachable);
+        }
+        resolve::call(self, to, request, launch).await
     }
 
     /// Lists the targets of the instance that `to` resolves to, with the
@@ -266,8 +300,8 @@ impl Platform<Bytes, OwnedFd> for Desktop {
         })
     }
 
-    fn has_manifest(&self, program: &ProgramId) -> bool {
-        self.manifest(program).is_some()
+    fn manifest(&self, program: &ProgramId) -> Option<Manifest> {
+        Desktop::manifest(self, program)
     }
 
     async fn launch(&self, program: &ProgramId) -> bool {
@@ -324,5 +358,25 @@ impl Platform<Bytes, OwnedFd> for Desktop {
 
     async fn targets(&self, channel: Channel) -> Result<Vec<Target>, SendError<ClientError>> {
         channel.targets().await
+    }
+
+    /// A manifest whose `id` does not have the syntax of this profile is
+    /// invalid: the outcome is unknown.
+    async fn describe(&self, channel: Channel) -> Result<Manifest, SendError<ClientError>> {
+        let m = channel.describe().await?;
+        if !manifest::follows_profile(&m) {
+            return Err(SendError::Interrupted(ClientError::MalformedResult(
+                "the `id` of the manifest is not a program identifier".into(),
+            )));
+        }
+        Ok(m)
+    }
+
+    async fn call(
+        &self,
+        channel: Channel,
+        request: Call<Bytes, OwnedFd>,
+    ) -> Result<Object, SendError<ClientError>> {
+        channel.call(request).await
     }
 }

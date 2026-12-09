@@ -2,8 +2,10 @@
 
 use std::fmt;
 
+use crate::name::Name;
+
 /// An error code. A code that a party does not know is treated as `failed`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ErrorCode {
     Denied,
     NotAccepted,
@@ -13,6 +15,10 @@ pub enum ErrorCode {
     UnsupportedVersion,
     Invalid,
     Failed,
+    /// A code that the program of a program operation names. Never one
+    /// that starts with `_`, nor `launched` or `unreachable`. A sender that
+    /// does not know it treats it as `failed` ([`ErrorCode::or_failed`]).
+    Program(Name),
 }
 
 impl ErrorCode {
@@ -27,7 +33,7 @@ impl ErrorCode {
         Self::Failed,
     ];
 
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             Self::Denied => "denied",
             Self::NotAccepted => "not_accepted",
@@ -37,15 +43,46 @@ impl ErrorCode {
             Self::UnsupportedVersion => "unsupported_version",
             Self::Invalid => "invalid",
             Self::Failed => "failed",
+            Self::Program(n) => n.as_str(),
         }
     }
 
-    /// Reads a code; an unknown code is `failed`.
+    /// Reads a code of the core; any other code is `failed`.
     pub fn from_code(s: &str) -> Self {
         Self::ALL
             .into_iter()
             .find(|c| c.as_str() == s)
             .unwrap_or(Self::Failed)
+    }
+
+    /// Reads the code of an error of a program operation: a code of the
+    /// core, or one that a program can name. `launched` and `unreachable`,
+    /// which only a sender reports, codes that start with `_`, which this
+    /// implementation does not know, and strings that are not names are
+    /// `failed`.
+    pub fn from_program_code(s: &str) -> Self {
+        match Self::from_code(s) {
+            Self::Failed => Self::program(s).unwrap_or(Self::Failed),
+            known => known,
+        }
+    }
+
+    /// A code that a program names, when it can name it: a name that does
+    /// not start with `_`, other than the codes of the core and the
+    /// outcomes that only a sender reports.
+    pub fn program(s: &str) -> Option<Self> {
+        let n = Name::new(s).ok()?;
+        let core = Self::ALL.iter().any(|c| c.as_str() == s);
+        (!n.is_reserved() && !core && s != "launched" && s != "unreachable")
+            .then_some(Self::Program(n))
+    }
+
+    /// The code for a sender that knows only the codes of the core.
+    pub fn or_failed(self) -> Self {
+        match self {
+            Self::Program(_) => Self::Failed,
+            c => c,
+        }
     }
 }
 
@@ -109,6 +146,12 @@ impl Error {
     pub fn failed(m: impl Into<String>) -> Self {
         Self::with_message(ErrorCode::Failed, m)
     }
+    /// An error with a code that the program of a program operation names.
+    /// `None` when the program cannot name that code
+    /// ([`ErrorCode::program`]).
+    pub fn program(code: &str, m: impl Into<String>) -> Option<Self> {
+        Some(Self::with_message(ErrorCode::program(code)?, m))
+    }
 }
 
 impl fmt::Display for Error {
@@ -134,6 +177,36 @@ mod tests {
         assert_eq!(ErrorCode::from_code("busy"), ErrorCode::Failed);
         assert_eq!(ErrorCode::from_code("DENIED"), ErrorCode::Failed);
         assert_eq!(ErrorCode::from_code("org.example.busy"), ErrorCode::Failed);
+    }
+
+    #[test]
+    fn program_codes() {
+        assert_eq!(ErrorCode::from_program_code("busy").as_str(), "busy");
+        assert!(matches!(
+            ErrorCode::from_program_code("busy"),
+            ErrorCode::Program(_)
+        ));
+        assert_eq!(ErrorCode::from_program_code("denied"), ErrorCode::Denied);
+        for failed in ["_busy", "launched", "unreachable", "a b", ""] {
+            assert_eq!(
+                ErrorCode::from_program_code(failed),
+                ErrorCode::Failed,
+                "{failed}"
+            );
+        }
+        assert_eq!(
+            ErrorCode::from_program_code("busy").or_failed(),
+            ErrorCode::Failed
+        );
+        assert!(Error::program("denied", "x").is_none());
+        assert!(Error::program("_x", "x").is_none());
+        assert_eq!(
+            Error::program("org.example.busy", "x")
+                .unwrap()
+                .code
+                .as_str(),
+            "org.example.busy"
+        );
     }
 
     #[test]

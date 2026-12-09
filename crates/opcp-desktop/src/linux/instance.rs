@@ -8,12 +8,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use opcp_core::{ProgramId, Receiver};
+use opcp_core::{Answers, ProgramId, Receiver};
 use opcp_http_unix::{Endpoint, Limits};
 use rustix::fs::{CWD, RenameFlags};
 use rustix::io::Errno;
 
 use super::dirs::MAX_PATH;
+use super::guard::Guarded;
 use super::identity::{Caller, LinuxIdentity, Via};
 
 /// The environment variable that carries the transport address of an
@@ -201,6 +202,7 @@ pub struct Instance {
     entry: (u64, u64),
     proc: PathBuf,
     unlisted: Registry,
+    answers: Arc<Answers>,
     endpoint: Endpoint,
 }
 
@@ -223,6 +225,7 @@ impl Instance {
             entry: placed.entry,
             proc,
             unlisted: Registry::default(),
+            answers: Arc::default(),
             endpoint: placed.endpoint,
         })
     }
@@ -240,6 +243,15 @@ impl Instance {
 
     /// Serves `receiver` on the published endpoint until accepting fails.
     /// The receiver sees [`Via::Published`].
+    ///
+    /// The defaults of the core apply: to a sender of the same user that
+    /// is not confined, every operation is allowed; to any other,
+    /// `describe`, `targets` and `deliver` are allowed and each program
+    /// operation asks the user through [`Receiver::ask`], which denies
+    /// when the receiver cannot ask. [`Receiver::permission`] can only make
+    /// them stricter. Answers are kept for each sender and operation while
+    /// the instance runs, across its endpoints. The manifest that
+    /// `describe` gives must have the program of the instance as `id`.
     pub async fn serve<R>(&self, receiver: Arc<R>, limits: Limits) -> io::Result<()>
     where
         R: Receiver<Caller, Bytes, OwnedFd> + 'static,
@@ -248,7 +260,12 @@ impl Instance {
             proc: self.proc.clone(),
             via: Via::Published,
         });
-        opcp_http_unix::serve(&self.endpoint, receiver, identity, limits).await
+        let guarded = Arc::new(Guarded {
+            inner: receiver,
+            program: self.program.clone(),
+            answers: self.answers.clone(),
+        });
+        opcp_http_unix::serve(&self.endpoint, guarded, identity, limits).await
     }
 
     /// Creates an unlisted endpoint, `<instance>.<key>` in the directory of
@@ -279,6 +296,7 @@ impl Instance {
             entry: placed.entry,
             proc: self.proc.clone(),
             registry: self.unlisted.clone(),
+            answers: self.answers.clone(),
             endpoint: placed.endpoint,
         })
     }
@@ -308,6 +326,7 @@ pub struct UnlistedEndpoint {
     entry: (u64, u64),
     proc: PathBuf,
     registry: Registry,
+    answers: Arc<Answers>,
     endpoint: Endpoint,
 }
 
@@ -328,7 +347,8 @@ impl UnlistedEndpoint {
     }
 
     /// Serves `receiver` on this endpoint until accepting fails. The
-    /// receiver sees [`Via::Unlisted`] with the key.
+    /// receiver sees [`Via::Unlisted`] with the key. Permissions are as in
+    /// [`Instance::serve`].
     pub async fn serve<R>(&self, receiver: Arc<R>, limits: Limits) -> io::Result<()>
     where
         R: Receiver<Caller, Bytes, OwnedFd> + 'static,
@@ -337,7 +357,12 @@ impl UnlistedEndpoint {
             proc: self.proc.clone(),
             via: Via::Unlisted(self.key.clone()),
         });
-        opcp_http_unix::serve(&self.endpoint, receiver, identity, limits).await
+        let guarded = Arc::new(Guarded {
+            inner: receiver,
+            program: self.program.clone(),
+            answers: self.answers.clone(),
+        });
+        opcp_http_unix::serve(&self.endpoint, guarded, identity, limits).await
     }
 
     /// Sets `OPCP_PARENT` to this endpoint in a process that the instance
